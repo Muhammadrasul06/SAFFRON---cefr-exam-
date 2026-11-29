@@ -1,0 +1,8 @@
+{
+  "name": "SAFFRON Examination Platform",
+  "description": "Simplified CEFR examination creation, automated audio and answer key configuration, one-click preview, and live student examination delivery.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
