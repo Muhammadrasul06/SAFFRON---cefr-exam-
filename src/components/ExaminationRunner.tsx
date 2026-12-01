@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Clock,
@@ -31,13 +31,16 @@ import {
   resolvePdfPageSelection,
 } from '../utils/examUtils';
 import {
+  ApiSyncError,
   applySessionTimerOverride,
   fetchStudentSessionStatus,
   submitExaminationAnswers,
   verifyAdminTimerOverride,
 } from '../utils/api';
+import { clearRunnerDraft, saveRunnerDraft } from '../utils/examCache';
 import { PdfViewer } from './PdfViewer';
 import { AudioPreviewPlayer } from './AudioPreviewPlayer';
+import { BufferedTextInput, SaveFlushProvider } from './BufferedInputs';
 
 interface ExaminationRunnerProps {
   exam: Examination;
@@ -46,6 +49,7 @@ interface ExaminationRunnerProps {
   studentCode?: string;
   onExit: () => void;
   onSubmitted?: (submission: Submission) => void;
+  onEnsureExamForSubmit?: (examId: string) => Promise<boolean>;
 }
 
 function getOptionGridClass(
@@ -117,6 +121,230 @@ function formatGroupTypeLabel(grp: QuestionGroupConfig): string {
   }
 }
 
+interface ExamTimerBadgeProps {
+  totalDurationSeconds: number;
+  timerDisabled: boolean;
+  stopped: boolean;
+  remainingSecondsRef: React.MutableRefObject<number>;
+}
+
+const ExamTimerBadge: React.FC<ExamTimerBadgeProps> = React.memo(
+  ({ totalDurationSeconds, timerDisabled, stopped, remainingSecondsRef }) => {
+    const [remainingSeconds, setRemainingSeconds] = useState<number>(totalDurationSeconds);
+
+    useEffect(() => {
+      remainingSecondsRef.current = remainingSeconds;
+    }, [remainingSeconds, remainingSecondsRef]);
+
+    useEffect(() => {
+      if (stopped || timerDisabled) return;
+      const timer = window.setInterval(() => {
+        setRemainingSeconds((prev) => {
+          const next = prev > 0 ? prev - 1 : 0;
+          remainingSecondsRef.current = next;
+          return next;
+        });
+      }, 1000);
+      return () => window.clearInterval(timer);
+    }, [stopped, timerDisabled, remainingSecondsRef]);
+
+    return (
+      <div
+        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-xs font-mono tabular-nums font-medium ${
+          timerDisabled
+            ? 'bg-amber-50 border-amber-300 text-amber-900'
+            : remainingSeconds < 300
+            ? 'bg-red-50 border-red-200 text-red-700'
+            : 'bg-neutral-50 border-neutral-200 text-neutral-800'
+        }`}
+      >
+        {timerDisabled ? (
+          <>
+            <PauseCircle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+            <span className="font-sans font-semibold">Timer Disabled (Admin)</span>
+          </>
+        ) : (
+          <>
+            <Clock className="w-3.5 h-3.5 shrink-0" />
+            <span>{formatDuration(remainingSeconds)}</span>
+          </>
+        )}
+      </div>
+    );
+  }
+);
+
+interface RunnerPdfPaneProps {
+  examId: string;
+  pdfFileId?: string;
+  pdfUrl?: string;
+  listeningPages: number[];
+  readingPages: number[];
+  combinedPdfMode: boolean;
+  section: 'listening' | 'reading';
+  currentPage: number;
+  visibleAllowedPages: number[];
+  onToggleCombined: () => void;
+  onPageChange: (page: number) => void;
+}
+
+const RunnerPdfPane: React.FC<RunnerPdfPaneProps> = React.memo(
+  ({
+    examId,
+    pdfFileId,
+    pdfUrl,
+    listeningPages,
+    readingPages,
+    combinedPdfMode,
+    section,
+    currentPage,
+    visibleAllowedPages,
+    onToggleCombined,
+    onPageChange,
+  }) => {
+    return (
+      <div className="lg:col-span-7 flex flex-col min-h-0 border-b lg:border-b-0 lg:border-r border-neutral-200 bg-neutral-100">
+        {pdfUrl ? (
+          <div className="flex flex-col h-full min-h-0">
+            <div className="bg-white border-b border-neutral-200 px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+              <span className="text-neutral-600 font-medium truncate tabular-nums">
+                {combinedPdfMode
+                  ? `Combined Paper · Listening p.${formatPageList(listeningPages)} & Reading p.${formatPageList(readingPages)}`
+                  : section === 'listening'
+                  ? `Listening Paper · Pages ${formatPageList(listeningPages)}`
+                  : `Reading Paper · Pages ${formatPageList(readingPages)}`}
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={onToggleCombined}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border text-xs font-medium transition-colors ${
+                    combinedPdfMode
+                      ? 'bg-neutral-900 border-neutral-900 text-white'
+                      : 'border-neutral-200 text-neutral-700 hover:bg-neutral-50'
+                  }`}
+                >
+                  <Layers className="w-3 h-3" />
+                  <span>{combinedPdfMode ? 'Section Only' : 'Combined Paper'}</span>
+                </button>
+              </div>
+            </div>
+            <PdfViewer
+              url={pdfUrl}
+              examId={examId}
+              fileId={pdfFileId}
+              currentPage={currentPage}
+              onPageChange={onPageChange}
+              allowedPages={visibleAllowedPages}
+              continuousScroll
+              allowModeToggle
+              className="flex-1 min-h-0 border-0 rounded-none"
+            />
+          </div>
+        ) : (
+          <div className="flex-1 flex items-center justify-center p-8 text-sm text-neutral-500">
+            No examination PDF uploaded yet.
+          </div>
+        )}
+      </div>
+    );
+  }
+);
+
+interface RunnerQuestionRowProps {
+  section: 'listening' | 'reading';
+  qNum: number;
+  currentVal: string;
+  qType: QuestionType;
+  options: string[];
+  optionLabels?: Record<string, string>;
+  hasDescriptiveLabels: boolean;
+  gridColsClass: string;
+  isMultiRowGrid: boolean;
+  onSetAnswer: (sec: 'listening' | 'reading', qNum: number, value: string) => void;
+}
+
+const RunnerQuestionRow: React.FC<RunnerQuestionRowProps> = React.memo(
+  ({
+    section,
+    qNum,
+    currentVal,
+    qType,
+    options,
+    optionLabels,
+    hasDescriptiveLabels,
+    gridColsClass,
+    isMultiRowGrid,
+    onSetAnswer,
+  }) => {
+    const commitText = useCallback(
+      (next: string) => {
+        onSetAnswer(section, qNum, next);
+      },
+      [onSetAnswer, section, qNum]
+    );
+
+    return (
+      <div
+        className={`flex gap-3 p-3 border border-neutral-200 rounded-xl bg-white ${
+          isMultiRowGrid ? 'items-start' : 'items-center'
+        }`}
+      >
+        <div className={`shrink-0 ${isMultiRowGrid ? 'pt-0.5' : ''}`}>
+          <span className="w-8 h-8 rounded-lg bg-neutral-100 text-neutral-900 font-mono text-xs font-semibold tabular-nums flex items-center justify-center border border-neutral-200/70">
+            {qNum}
+          </span>
+        </div>
+
+        {qType === 'gap_fill' || qType === 'short_answer' ? (
+          <div className="flex-1 min-w-0">
+            <BufferedTextInput
+              type="text"
+              value={currentVal}
+              onCommit={commitText}
+              debounceMs={140}
+              commitOnEnter
+              placeholder={
+                qType === 'short_answer'
+                  ? 'Write your answer...'
+                  : 'Type word or number...'
+              }
+              aria-label={`Question ${qNum} answer`}
+              className="w-full min-h-[40px] px-3.5 py-2 text-sm border border-neutral-300 rounded-lg bg-neutral-50/40 focus:bg-white focus:outline-none focus:ring-2 focus:ring-amber-600/20 focus:border-amber-600 text-neutral-900 placeholder:text-neutral-400"
+            />
+          </div>
+        ) : (
+          <div className={`flex-1 min-w-0 grid gap-2 ${gridColsClass}`}>
+            {options.map((opt) => {
+              const selected = currentVal.toUpperCase() === opt.toUpperCase();
+              const labelText = formatOptionButtonText(opt, qType, optionLabels);
+              return (
+                <button
+                  key={opt}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => onSetAnswer(section, qNum, selected ? '' : opt)}
+                  className={`w-full min-w-0 min-h-[40px] px-2.5 py-2 rounded-lg border text-xs font-semibold leading-tight transition-colors flex items-center ${
+                    hasDescriptiveLabels && qType === 'matching'
+                      ? 'justify-start text-left'
+                      : 'justify-center text-center'
+                  } ${
+                    selected
+                      ? 'bg-amber-600 border-amber-600 text-white shadow-xs'
+                      : 'bg-white border-neutral-200 text-neutral-800 hover:border-amber-400 hover:bg-amber-50/40'
+                  }`}
+                >
+                  <span className="break-words">{labelText}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  }
+);
+
 export const ExaminationRunner: React.FC<ExaminationRunnerProps> = ({
   exam,
   mode,
@@ -124,6 +352,7 @@ export const ExaminationRunner: React.FC<ExaminationRunnerProps> = ({
   studentCode = 'PREVIEW',
   onExit,
   onSubmitted,
+  onEnsureExamForSubmit,
 }) => {
   const pageSelection = useMemo(
     () => (exam.pdf ? resolvePdfPageSelection(exam.pdf) : null),
@@ -139,10 +368,17 @@ export const ExaminationRunner: React.FC<ExaminationRunnerProps> = ({
 
   const [listeningAnswers, setListeningAnswers] = useState<Record<number, string>>({});
   const [readingAnswers, setReadingAnswers] = useState<Record<number, string>>({});
+  const listeningAnswersRef = useRef<Record<number, string>>({});
+  const readingAnswersRef = useRef<Record<number, string>>({});
+
+  const flushInputsRef = useRef<() => void>(() => {});
+  const handleExposeFlushAll = useCallback((fn: () => void) => {
+    flushInputsRef.current = fn;
+  }, []);
 
   const [startedAt] = useState<string>(() => new Date().toISOString());
   const totalDurationSeconds = (exam.session.durationMinutes || 110) * 60;
-  const [remainingSeconds, setRemainingSeconds] = useState<number>(totalDurationSeconds);
+  const remainingSecondsRef = useRef<number>(totalDurationSeconds);
   const [timerDisabled, setTimerDisabled] = useState<boolean>(
     Boolean(exam.session.timerDisabled)
   );
@@ -179,14 +415,6 @@ export const ExaminationRunner: React.FC<ExaminationRunnerProps> = ({
       window.clearInterval(interval);
     };
   }, [exam.id, mode, result]);
-
-  useEffect(() => {
-    if (result || timerDisabled) return;
-    const timer = window.setInterval(() => {
-      setRemainingSeconds((prev) => (prev > 0 ? prev - 1 : 0));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [result, timerDisabled]);
 
   const handleVerifyAdminPassword = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -255,6 +483,7 @@ export const ExaminationRunner: React.FC<ExaminationRunnerProps> = ({
   }, [pageSelection, section, combinedPdfMode]);
 
   const handleSwitchSection = (nextSection: 'listening' | 'reading') => {
+    flushInputsRef.current();
     setSection(nextSection);
     setPartIndex(0);
     if (pageSelection) {
@@ -280,41 +509,87 @@ export const ExaminationRunner: React.FC<ExaminationRunnerProps> = ({
     [exam.structure.readingParts]
   );
 
-  const listeningAnsweredCount = allListeningNums.filter(
-    (q) => (listeningAnswers[q] ?? '').trim().length > 0
-  ).length;
-  const readingAnsweredCount = allReadingNums.filter(
-    (q) => (readingAnswers[q] ?? '').trim().length > 0
-  ).length;
+  const listeningAnsweredCount = useMemo(
+    () =>
+      allListeningNums.filter((q) => (listeningAnswers[q] ?? '').trim().length > 0).length,
+    [allListeningNums, listeningAnswers]
+  );
+  const readingAnsweredCount = useMemo(
+    () =>
+      allReadingNums.filter((q) => (readingAnswers[q] ?? '').trim().length > 0).length,
+    [allReadingNums, readingAnswers]
+  );
 
-  const setAnswer = (qNum: number, value: string) => {
-    if (section === 'listening') {
-      setListeningAnswers((prev) => ({ ...prev, [qNum]: value }));
-    } else {
-      setReadingAnswers((prev) => ({ ...prev, [qNum]: value }));
-    }
-  };
+  const setAnswer = useCallback(
+    (sec: 'listening' | 'reading', qNum: number, value: string) => {
+      if (sec === 'listening') {
+        const next = { ...listeningAnswersRef.current, [qNum]: value };
+        listeningAnswersRef.current = next;
+        setListeningAnswers(next);
+      } else {
+        const next = { ...readingAnswersRef.current, [qNum]: value };
+        readingAnswersRef.current = next;
+        setReadingAnswers(next);
+      }
+    },
+    []
+  );
+
+  const handleToggleCombinedPdf = useCallback(() => {
+    setCombinedPdfMode((v) => !v);
+  }, []);
 
   const handleSubmit = async () => {
+    flushInputsRef.current();
     setSubmitting(true);
     setSubmitError(null);
+    const usedSeconds = Math.max(1, totalDurationSeconds - remainingSecondsRef.current);
+    const payload = {
+      examId: exam.id,
+      studentName,
+      studentCode,
+      startedAt,
+      durationUsedSeconds: usedSeconds,
+      listeningAnswers: listeningAnswersRef.current,
+      readingAnswers: readingAnswersRef.current,
+      isPreview: mode === 'preview',
+    };
+    const draftKey = `pending_submit_${exam.id}_${studentCode}`;
+
     try {
-      const usedSeconds = Math.max(1, totalDurationSeconds - remainingSeconds);
-      const sub = await submitExaminationAnswers({
-        examId: exam.id,
-        studentName,
-        studentCode,
-        startedAt,
-        durationUsedSeconds: usedSeconds,
-        listeningAnswers,
-        readingAnswers,
-        isPreview: mode === 'preview',
-      });
+      let sub: Submission;
+      try {
+        sub = await submitExaminationAnswers(payload);
+      } catch (err) {
+        if (
+          err instanceof ApiSyncError &&
+          err.status === 404 &&
+          onEnsureExamForSubmit
+        ) {
+          const restored = await onEnsureExamForSubmit(exam.id);
+          if (restored) {
+            sub = await submitExaminationAnswers(payload);
+          } else {
+            throw err;
+          }
+        } else {
+          throw err;
+        }
+      }
+      await clearRunnerDraft(draftKey);
       setResult(sub);
       setConfirmSubmit(false);
       onSubmitted?.(sub);
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : 'Submission failed.');
+      await saveRunnerDraft({
+        draftKey,
+        examId: exam.id,
+        listeningAnswers: listeningAnswersRef.current,
+        readingAnswers: readingAnswersRef.current,
+        updatedAt: new Date().toISOString(),
+      });
+      const baseMsg = err instanceof Error ? err.message : 'Submission failed.';
+      setSubmitError(`${baseMsg} Your responses have been saved locally.`);
     } finally {
       setSubmitting(false);
     }
@@ -438,6 +713,7 @@ export const ExaminationRunner: React.FC<ExaminationRunnerProps> = ({
   }
 
   return (
+    <SaveFlushProvider onExposeFlushAll={handleExposeFlushAll}>
     <div className="h-screen flex flex-col bg-neutral-100 overflow-hidden">
       {/* Distraction-Free Examination Top Bar */}
       <header className="bg-white border-b border-neutral-200 px-4 sm:px-5 py-2.5 flex items-center justify-between gap-3 shrink-0">
@@ -473,27 +749,12 @@ export const ExaminationRunner: React.FC<ExaminationRunnerProps> = ({
           </div>
 
           <div className="flex items-center gap-1">
-            <div
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-xs font-mono tabular-nums font-medium ${
-                timerDisabled
-                  ? 'bg-amber-50 border-amber-300 text-amber-900'
-                  : remainingSeconds < 300
-                  ? 'bg-red-50 border-red-200 text-red-700'
-                  : 'bg-neutral-50 border-neutral-200 text-neutral-800'
-              }`}
-            >
-              {timerDisabled ? (
-                <>
-                  <PauseCircle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-                  <span className="font-sans font-semibold">Timer Disabled (Admin)</span>
-                </>
-              ) : (
-                <>
-                  <Clock className="w-3.5 h-3.5 shrink-0" />
-                  <span>{formatDuration(remainingSeconds)}</span>
-                </>
-              )}
-            </div>
+            <ExamTimerBadge
+              totalDurationSeconds={totalDurationSeconds}
+              timerDisabled={timerDisabled}
+              stopped={Boolean(result)}
+              remainingSecondsRef={remainingSecondsRef}
+            />
 
             <button
               type="button"
@@ -508,7 +769,10 @@ export const ExaminationRunner: React.FC<ExaminationRunnerProps> = ({
 
           <button
             type="button"
-            onClick={() => setConfirmSubmit(true)}
+            onClick={() => {
+              flushInputsRef.current();
+              setConfirmSubmit(true);
+            }}
             className="inline-flex items-center gap-1.5 px-3.5 sm:px-4 py-1.5 text-xs font-semibold bg-amber-600 text-white rounded-md hover:bg-amber-700 transition-colors whitespace-nowrap shrink-0"
           >
             <Send className="w-3.5 h-3.5" />
@@ -700,48 +964,19 @@ export const ExaminationRunner: React.FC<ExaminationRunnerProps> = ({
       {/* Split-Screen Examination Workspace */}
       <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12">
         {/* Left Pane: Continuous Scrollable PDF (strictly filtered to visibleAllowedPages) */}
-        <div className="lg:col-span-7 flex flex-col min-h-0 border-b lg:border-b-0 lg:border-r border-neutral-200 bg-neutral-100">
-          {exam.pdf && pageSelection ? (
-            <div className="flex flex-col h-full min-h-0">
-              <div className="bg-white border-b border-neutral-200 px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
-                <span className="text-neutral-600 font-medium truncate tabular-nums">
-                  {combinedPdfMode
-                    ? `Combined Paper · Listening p.${formatPageList(pageSelection.listeningPages)} & Reading p.${formatPageList(pageSelection.readingPages)}`
-                    : section === 'listening'
-                    ? `Listening Paper · Pages ${formatPageList(pageSelection.listeningPages)}`
-                    : `Reading Paper · Pages ${formatPageList(pageSelection.readingPages)}`}
-                </span>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setCombinedPdfMode((v) => !v)}
-                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border text-xs font-medium transition-colors ${
-                      combinedPdfMode
-                        ? 'bg-neutral-900 border-neutral-900 text-white'
-                        : 'border-neutral-200 text-neutral-700 hover:bg-neutral-50'
-                    }`}
-                  >
-                    <Layers className="w-3 h-3" />
-                    <span>{combinedPdfMode ? 'Section Only' : 'Combined Paper'}</span>
-                  </button>
-                </div>
-              </div>
-              <PdfViewer
-                url={exam.pdf.url}
-                currentPage={currentPage}
-                onPageChange={setCurrentPage}
-                allowedPages={visibleAllowedPages}
-                continuousScroll
-                allowModeToggle
-                className="flex-1 min-h-0 border-0 rounded-none"
-              />
-            </div>
-          ) : (
-            <div className="flex-1 flex items-center justify-center p-8 text-sm text-neutral-500">
-              No examination PDF uploaded yet.
-            </div>
-          )}
-        </div>
+        <RunnerPdfPane
+          examId={exam.id}
+          pdfFileId={exam.pdf?.fileId}
+          pdfUrl={exam.pdf && pageSelection ? exam.pdf.url : undefined}
+          listeningPages={pageSelection?.listeningPages ?? []}
+          readingPages={pageSelection?.readingPages ?? []}
+          combinedPdfMode={combinedPdfMode}
+          section={section}
+          currentPage={currentPage}
+          visibleAllowedPages={visibleAllowedPages}
+          onToggleCombined={handleToggleCombinedPdf}
+          onPageChange={setCurrentPage}
+        />
 
         {/* Right Pane: Independent Scroll Answer Panel & Audio Player */}
         <div className="lg:col-span-5 flex flex-col min-h-0 bg-white">
@@ -782,7 +1017,10 @@ export const ExaminationRunner: React.FC<ExaminationRunnerProps> = ({
                   <button
                     key={part.partNumber}
                     type="button"
-                    onClick={() => setPartIndex(idx)}
+                    onClick={() => {
+                      flushInputsRef.current();
+                      setPartIndex(idx);
+                    }}
                     className={`px-3 py-1.5 rounded-md border text-xs font-medium whitespace-nowrap shrink-0 transition-colors tabular-nums ${
                       isSelected
                         ? 'bg-neutral-900 border-neutral-900 text-white'
@@ -801,6 +1039,8 @@ export const ExaminationRunner: React.FC<ExaminationRunnerProps> = ({
                 {partAudio ? (
                   <AudioPreviewPlayer
                     src={partAudio.url}
+                    examId={exam.id}
+                    fileId={partAudio.fileId}
                     label={`Listening Part ${activeListeningPartNum} · ${partAudio.originalName}`}
                     segmentStart={partSegment?.startSeconds}
                     segmentEnd={partSegment?.endSeconds}
@@ -864,65 +1104,19 @@ export const ExaminationRunner: React.FC<ExaminationRunnerProps> = ({
                         : readingAnswers[qNum] ?? '';
 
                     return (
-                      <div
+                      <RunnerQuestionRow
                         key={`${section}_${qNum}`}
-                        className={`flex gap-3 p-3 border border-neutral-200 rounded-xl bg-white ${
-                          isMultiRowGrid ? 'items-start' : 'items-center'
-                        }`}
-                      >
-                        <div className={`shrink-0 ${isMultiRowGrid ? 'pt-0.5' : ''}`}>
-                          <span className="w-8 h-8 rounded-lg bg-neutral-100 text-neutral-900 font-mono text-xs font-semibold tabular-nums flex items-center justify-center border border-neutral-200/70">
-                            {qNum}
-                          </span>
-                        </div>
-
-                        {qType === 'gap_fill' || qType === 'short_answer' ? (
-                          <div className="flex-1 min-w-0">
-                            <input
-                              type="text"
-                              value={currentVal}
-                              onChange={(e) => setAnswer(qNum, e.target.value)}
-                              placeholder={
-                                qType === 'short_answer'
-                                  ? 'Write your answer...'
-                                  : 'Type word or number...'
-                              }
-                              aria-label={`Question ${qNum} answer`}
-                              className="w-full min-h-[40px] px-3.5 py-2 text-sm border border-neutral-300 rounded-lg bg-neutral-50/40 focus:bg-white focus:outline-none focus:ring-2 focus:ring-amber-600/20 focus:border-amber-600 text-neutral-900 placeholder:text-neutral-400"
-                            />
-                          </div>
-                        ) : (
-                          <div className={`flex-1 min-w-0 grid gap-2 ${gridColsClass}`}>
-                            {options.map((opt) => {
-                              const selected = currentVal.toUpperCase() === opt.toUpperCase();
-                              const labelText = formatOptionButtonText(
-                                opt,
-                                qType,
-                                grp.optionLabels
-                              );
-                              return (
-                                <button
-                                  key={opt}
-                                  type="button"
-                                  aria-pressed={selected}
-                                  onClick={() => setAnswer(qNum, selected ? '' : opt)}
-                                  className={`w-full min-w-0 min-h-[40px] px-2.5 py-2 rounded-lg border text-xs font-semibold leading-tight transition-colors flex items-center ${
-                                    hasDescriptiveLabels && qType === 'matching'
-                                      ? 'justify-start text-left'
-                                      : 'justify-center text-center'
-                                  } ${
-                                    selected
-                                      ? 'bg-amber-600 border-amber-600 text-white shadow-xs'
-                                      : 'bg-white border-neutral-200 text-neutral-800 hover:border-amber-400 hover:bg-amber-50/40'
-                                  }`}
-                                >
-                                  <span className="break-words">{labelText}</span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
+                        section={section}
+                        qNum={qNum}
+                        currentVal={currentVal}
+                        qType={qType}
+                        options={options}
+                        optionLabels={grp.optionLabels}
+                        hasDescriptiveLabels={hasDescriptiveLabels}
+                        gridColsClass={gridColsClass}
+                        isMultiRowGrid={isMultiRowGrid}
+                        onSetAnswer={setAnswer}
+                      />
                     );
                   })}
                 </div>
@@ -936,6 +1130,7 @@ export const ExaminationRunner: React.FC<ExaminationRunnerProps> = ({
               type="button"
               disabled={partIndex === 0 && section === 'listening'}
               onClick={() => {
+                flushInputsRef.current();
                 if (partIndex > 0) {
                   setPartIndex(partIndex - 1);
                 } else if (section === 'reading') {
@@ -962,6 +1157,7 @@ export const ExaminationRunner: React.FC<ExaminationRunnerProps> = ({
                 partIndex >= exam.structure.readingParts.length - 1
               }
               onClick={() => {
+                flushInputsRef.current();
                 if (partIndex < activeParts.length - 1) {
                   setPartIndex(partIndex + 1);
                 } else if (section === 'listening') {
@@ -976,5 +1172,6 @@ export const ExaminationRunner: React.FC<ExaminationRunnerProps> = ({
         </div>
       </div>
     </div>
+    </SaveFlushProvider>
   );
 };

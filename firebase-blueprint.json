@@ -1,0 +1,562 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "Administrator Profile",
+      "description": "Stores administrator identity metadata and one-time reference exam onboarding state.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "seededReferenceExam": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        }
+      },
+      "required": ["uid", "email", "seededReferenceExam", "createdAt", "updatedAt"]
+    },
+    "Examination": {
+      "title": "Examination",
+      "description": "Core examination configuration, structure, PDF metadata, audio metadata, and session settings owned by an administrator.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "status": {
+          "type": "string",
+          "enum": ["draft", "published", "closed"]
+        },
+        "revision": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        },
+        "publishedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "pdf": {
+          "type": "object"
+        },
+        "pdfPreviewVerified": {
+          "type": "boolean"
+        },
+        "audio": {
+          "type": "object"
+        },
+        "structure": {
+          "type": "object"
+        },
+        "answerKeySummary": {
+          "type": "object"
+        },
+        "session": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "name",
+        "status",
+        "revision",
+        "createdAt",
+        "updatedAt",
+        "pdfPreviewVerified",
+        "audio",
+        "structure",
+        "answerKeySummary",
+        "session"
+      ]
+    },
+    "PrivateAnswerKey": {
+      "title": "Private Answer Key",
+      "description": "Confidential answer key entries isolated strictly to the owning administrator.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "listening": {
+          "type": "object"
+        },
+        "reading": {
+          "type": "object"
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "verifiedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "source": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "duplicateFlags": {
+          "type": "array"
+        },
+        "unmappedItems": {
+          "type": "array"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        }
+      },
+      "required": ["ownerUid", "listening", "reading", "verified", "updatedAt"]
+    },
+    "ExamFileMeta": {
+      "title": "Examination File Metadata",
+      "description": "Metadata manifest for a permanently stored PDF or Listening audio file.",
+      "type": "object",
+      "properties": {
+        "fileId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "examId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "filename": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "originalName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "size": {
+          "type": "integer"
+        },
+        "totalChunks": {
+          "type": "integer"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["pdf", "audio"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "fileId",
+        "examId",
+        "ownerUid",
+        "filename",
+        "originalName",
+        "mimeType",
+        "size",
+        "totalChunks",
+        "kind",
+        "createdAt"
+      ]
+    },
+    "ExamFileChunk": {
+      "title": "Examination File Chunk",
+      "description": "Ordered base64 payload slice of an examination PDF or audio file.",
+      "type": "object",
+      "properties": {
+        "chunkIndex": {
+          "type": "integer"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "data": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 850000
+        }
+      },
+      "required": ["chunkIndex", "ownerUid", "data"]
+    },
+    "PublishedSession": {
+      "title": "Published Candidate Session",
+      "description": "Sanitized published session entry keyed by accessCode without answer keys or student PII.",
+      "type": "object",
+      "properties": {
+        "accessCode": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "examId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "status": {
+          "type": "string",
+          "enum": ["draft", "published", "closed"]
+        },
+        "isOpen": {
+          "type": "boolean"
+        },
+        "durationMinutes": {
+          "type": "integer"
+        },
+        "accessMode": {
+          "type": "string",
+          "enum": ["open", "restricted"]
+        },
+        "allowedStudentCodes": {
+          "type": "array"
+        },
+        "pdf": {
+          "type": "object"
+        },
+        "audio": {
+          "type": "object"
+        },
+        "structure": {
+          "type": "object"
+        },
+        "timerDisabled": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "accessCode",
+        "examId",
+        "ownerUid",
+        "name",
+        "status",
+        "isOpen",
+        "durationMinutes",
+        "accessMode",
+        "allowedStudentCodes",
+        "audio",
+        "structure",
+        "timerDisabled",
+        "updatedAt"
+      ]
+    },
+    "Student": {
+      "title": "Student Roster Record",
+      "description": "Administrator-scoped student roster entry containing candidate PII.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "studentCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "group": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        }
+      },
+      "required": ["id", "ownerUid", "fullName", "email", "studentCode", "group", "createdAt"]
+    },
+    "Submission": {
+      "title": "Examination Submission",
+      "description": "Scored candidate examination submission stored under the owning administrator.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "examId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "examName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "studentName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "studentCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "startedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "submittedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "durationUsedSeconds": {
+          "type": "integer"
+        },
+        "listeningAnswers": {
+          "type": "object"
+        },
+        "readingAnswers": {
+          "type": "object"
+        },
+        "listeningScore": {
+          "type": "integer"
+        },
+        "listeningMax": {
+          "type": "integer"
+        },
+        "readingScore": {
+          "type": "integer"
+        },
+        "readingMax": {
+          "type": "integer"
+        },
+        "totalScore": {
+          "type": "integer"
+        },
+        "totalMax": {
+          "type": "integer"
+        },
+        "percentage": {
+          "type": "integer"
+        },
+        "cefrBand": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "itemResults": {
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "examId",
+        "examName",
+        "studentName",
+        "studentCode",
+        "startedAt",
+        "submittedAt",
+        "durationUsedSeconds",
+        "listeningAnswers",
+        "readingAnswers",
+        "listeningScore",
+        "listeningMax",
+        "readingScore",
+        "readingMax",
+        "totalScore",
+        "totalMax",
+        "percentage",
+        "cefrBand",
+        "itemResults"
+      ]
+    },
+    "TimerAuditLog": {
+      "title": "Timer Override Audit Log",
+      "description": "Audit trail entry for administrator timer overrides.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "examId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "examName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "action": {
+          "type": "string",
+          "enum": ["disabled", "enabled", "password_updated"]
+        },
+        "adminName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "timestamp": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 300
+        }
+      },
+      "required": ["id", "ownerUid", "examId", "examName", "action", "adminName", "timestamp"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Administrator user profiles isolated per authenticated UID."
+    },
+    "/examinations/{examId}": {
+      "schema": { "$ref": "#/entities/Examination" },
+      "description": "Primary examination documents owned and isolated by ownerUid."
+    },
+    "/examinations/{examId}/private/answerKey": {
+      "schema": { "$ref": "#/entities/PrivateAnswerKey" },
+      "description": "Confidential answer key subcollection accessible solely to the owning administrator."
+    },
+    "/examinations/{examId}/fileMeta/{fileId}": {
+      "schema": { "$ref": "#/entities/ExamFileMeta" },
+      "description": "Metadata manifest for permanently stored examination PDF and Listening audio files."
+    },
+    "/examinations/{examId}/fileMeta/{fileId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/ExamFileChunk" },
+      "description": "Base64-encoded chunks for examination PDF and audio files."
+    },
+    "/publishedSessions/{accessCode}": {
+      "schema": { "$ref": "#/entities/PublishedSession" },
+      "description": "Sanitized published examination lookup keyed by student accessCode (no answer keys or student PII)."
+    },
+    "/students/{studentId}": {
+      "schema": { "$ref": "#/entities/Student" },
+      "description": "Student roster records isolated per administrator ownerUid."
+    },
+    "/submissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/Submission" },
+      "description": "Scored candidate submissions isolated per administrator ownerUid."
+    },
+    "/timerAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/TimerAuditLog" },
+      "description": "Timer override audit entries isolated per administrator ownerUid."
+    }
+  }
+}

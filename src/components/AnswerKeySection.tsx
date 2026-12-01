@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   FileScan,
@@ -16,158 +16,371 @@ import type {
   AnswerAnalysisIssue,
   AnswerEntry,
   AnswerKeyConfig,
-  Examination,
+  ExamStructure,
+  QuestionType,
   UnmappedAnswerItem,
 } from '../types/exam';
 import {
   analyzeAnswerKey,
+  buildQuestionMetaMap,
   expandAcceptableAnswerVariants,
   formatFileSize,
   getEffectiveGroupsForPart,
-  getOptionLabelsForQuestion,
-  getPartOptionsForQuestion,
-  getQuestionGroupForNumber,
   getQuestionNumbersForParts,
   normalizeHomoglyphs,
   parsePastedAnswers,
 } from '../utils/examUtils';
-import { extractAnswerKeyViaOcr, type UploadByteProgress } from '../utils/api';
+import {
+  HttpStatusError,
+  extractAnswerKeyViaOcr,
+  generateUploadId,
+  uploadAnswerKeyFile,
+  type UploadedAnswerKeyFile,
+  type UploadByteProgress,
+} from '../utils/api';
+import { cacheLocalExamBlob } from '../lib/firestoreStore';
+import { BufferedTextInput } from './BufferedInputs';
 
 interface AnswerKeySectionProps {
-  exam: Examination;
-  onSaveAnswerKey: (nextKey: AnswerKeyConfig) => Promise<void>;
+  examId: string;
+  hasExamPdf: boolean;
+  structure: ExamStructure;
+  answerKey: AnswerKeyConfig;
+  onEnsurePdfReady?: () => Promise<void>;
+  onEnsureExamOnServer?: () => Promise<void>;
+  onSaveAnswerKey: (nextKey: AnswerKeyConfig) => void | Promise<void>;
 }
 
-type OcrStage = 'idle' | 'uploading' | 'ocr' | 'recognizing' | 'mapping' | 'verification';
+type AnswerKeyStage =
+  | 'idle'
+  | 'waiting'
+  | 'uploading'
+  | 'uploaded'
+  | 'processing'
+  | 'saving'
+  | 'ready'
+  | 'failed';
 
-const OCR_STAGES: Array<{ id: OcrStage; label: string }> = [
-  { id: 'uploading', label: '1. File Upload' },
-  { id: 'ocr', label: '2. OCR Extraction' },
-  { id: 'recognizing', label: '3. Answer Recognition' },
-  { id: 'mapping', label: '4. Question Mapping' },
-  { id: 'verification', label: '5. Verification' },
+const OCR_STAGE_STEPS: Array<{ id: 'upload' | 'ocr' | 'save' | 'ready'; label: string }> = [
+  { id: 'upload', label: '1. Upload File' },
+  { id: 'ocr', label: '2. OCR Recognition' },
+  { id: 'save', label: '3. Save Answer Key' },
+  { id: 'ready', label: '4. Ready for Review' },
 ];
 
-export const AnswerKeySection: React.FC<AnswerKeySectionProps> = ({
-  exam,
+const STAGE_LABEL_TEXT: Record<AnswerKeyStage, string> = {
+  idle: '',
+  waiting: 'Waiting to upload',
+  uploading: 'Uploading',
+  uploaded: 'Uploaded successfully',
+  processing: 'Processing (OCR)',
+  saving: 'Saving answer key',
+  ready: 'Ready',
+  failed: 'Failed',
+};
+
+function validateAnswerKeyFile(file: File): string | null {
+  if (file.size <= 0) return `"${file.name}" is empty (0 bytes).`;
+  if (file.size > 40 * 1024 * 1024) return `"${file.name}" exceeds the 40 MB answer-key limit.`;
+  const lower = file.name.toLowerCase();
+  const validExt = /\.(pdf|png|jpe?g|webp)$/i.test(lower);
+  const validMime =
+    file.type === 'application/pdf' ||
+    file.type === 'image/png' ||
+    file.type === 'image/jpeg' ||
+    file.type === 'image/webp';
+  if (!validExt && !validMime) {
+    return 'Unsupported answer-key format. Upload a PDF, PNG, JPG, or WEBP file.';
+  }
+  return null;
+}
+
+interface AnswerKeyQuestionCellProps {
+  section: 'listening' | 'reading';
+  qNum: number;
+  entry?: AnswerEntry;
+  qType: QuestionType;
+  opts: string[];
+  optLabels?: Record<string, string>;
+  warningKind?: string;
+  onUpdateAnswer: (sec: 'listening' | 'reading', qNum: number, rawInput: string) => void;
+  onSetSingleOption: (sec: 'listening' | 'reading', qNum: number, opt: string) => void;
+}
+
+const AnswerKeyQuestionCell: React.FC<AnswerKeyQuestionCellProps> = React.memo(
+  ({
+    section,
+    qNum,
+    entry,
+    qType,
+    opts,
+    optLabels,
+    warningKind,
+    onUpdateAnswer,
+    onSetSingleOption,
+  }) => {
+    const current = entry?.acceptableAnswers ?? [];
+    const displayValue = entry?.rawText || current.join(' / ');
+    const hasWarning = Boolean(warningKind);
+
+    const showQuickButtons =
+      (qType === 'multiple_choice' ||
+        qType === 'true_false' ||
+        qType === 'tfni' ||
+        qType === 'matching') &&
+      opts.length > 0 &&
+      opts.length <= 4;
+
+    const handleCommitText = useCallback(
+      (nextVal: string) => {
+        onUpdateAnswer(section, qNum, nextVal);
+      },
+      [onUpdateAnswer, section, qNum]
+    );
+
+    return (
+      <div
+        className={`p-2 border rounded-md space-y-1 ${
+          hasWarning
+            ? 'border-amber-400 bg-amber-50/40'
+            : 'border-neutral-200 bg-neutral-50/40'
+        }`}
+      >
+        <div className="flex items-center gap-2">
+          <span className="w-6 text-xs font-mono font-semibold text-neutral-700 tabular-nums shrink-0">
+            {qNum}.
+          </span>
+
+          {showQuickButtons ? (
+            <div className="flex items-center gap-1 flex-1">
+              {opts.map((opt) => {
+                const active = current.some(
+                  (a) => a.toUpperCase() === opt.toUpperCase()
+                );
+                const labelSuffix = optLabels?.[opt];
+                return (
+                  <button
+                    key={opt}
+                    type="button"
+                    title={labelSuffix ? `${opt} · ${labelSuffix}` : opt}
+                    onClick={() => onSetSingleOption(section, qNum, opt)}
+                    className={`flex-1 py-1 px-1 rounded text-xs font-semibold border transition-colors truncate ${
+                      active
+                        ? 'bg-amber-600 border-amber-600 text-white'
+                        : 'bg-white border-neutral-200 text-neutral-700 hover:border-neutral-400'
+                    }`}
+                  >
+                    {opt}
+                    {labelSuffix && (
+                      <span className="ml-1 text-[10px] font-normal opacity-80">
+                        {labelSuffix === 'No Information' ? 'NI' : labelSuffix}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <BufferedTextInput
+              type="text"
+              value={displayValue}
+              onCommit={handleCommitText}
+              debounceMs={240}
+              commitOnEnter
+              placeholder={
+                qType === 'matching'
+                  ? `e.g. ${opts[0] ?? 'A'}`
+                  : 'answer1 / answer2'
+              }
+              aria-label={`Answer key for ${section} question ${qNum}`}
+              className="flex-1 min-w-0 px-2 py-1 text-xs font-mono bg-white border border-neutral-200 rounded focus:outline-none focus:border-amber-600"
+            />
+          )}
+        </div>
+
+        {current.length > 1 && !showQuickButtons && (
+          <div className="pl-8 text-[10px] font-mono text-neutral-500 truncate">
+            Accepts: {current.join(' · ')}
+          </div>
+        )}
+        {warningKind && (
+          <div className="pl-8 text-[10px] text-amber-800 font-medium">
+            {warningKind.replace('_', ' ')}
+          </div>
+        )}
+      </div>
+    );
+  }
+);
+
+export const AnswerKeySection: React.FC<AnswerKeySectionProps> = React.memo(({
+  examId,
+  hasExamPdf,
+  structure,
+  answerKey,
+  onEnsurePdfReady,
+  onEnsureExamOnServer,
   onSaveAnswerKey,
 }) => {
   const ocrInputRef = useRef<HTMLInputElement | null>(null);
+  const ocrInFlightRef = useRef<boolean>(false);
+  const activeAkUploadIdRef = useRef<{ sig: string; id: string } | null>(null);
+
   const [method, setMethod] = useState<'manual' | 'ocr' | 'paste'>('manual');
   const [activeSection, setActiveSection] = useState<'listening' | 'reading'>('listening');
   const [ocrDragging, setOcrDragging] = useState(false);
 
   const [pasteText, setPasteText] = useState('');
+  const deferredPasteText = useDeferredValue(pasteText);
   const [pasteTarget, setPasteTarget] = useState<'auto' | 'listening' | 'reading'>('auto');
 
-  const [ocrStage, setOcrStage] = useState<OcrStage>('idle');
+  const [ocrStage, setOcrStage] = useState<AnswerKeyStage>('idle');
+  const [uploadedAkFile, setUploadedAkFile] = useState<UploadedAnswerKeyFile | null>(null);
   const [ocrByteProgress, setOcrByteProgress] = useState<UploadByteProgress | null>(null);
   const [ocrError, setOcrError] = useState<string | null>(null);
   const [ocrNotice, setOcrNotice] = useState<string | null>(null);
-  const [lastOcrPayload, setLastOcrPayload] = useState<{ file?: File; useExamPdf?: boolean } | null>(null);
+  const [lastOcrPayload, setLastOcrPayload] = useState<{
+    file?: File;
+    uploadedFilename?: string;
+    useExamPdf?: boolean;
+  } | null>(null);
 
   // Per-unmapped-item inline assignment state
   const [unmapAssign, setUnmapAssign] = useState<
     Record<string, { section: 'listening' | 'reading'; questionNumber: number }>
   >({});
 
+  const answerKeyRef = useRef(answerKey);
+  answerKeyRef.current = answerKey;
+  const onSaveAnswerKeyRef = useRef(onSaveAnswerKey);
+  onSaveAnswerKeyRef.current = onSaveAnswerKey;
+
   const lNums = useMemo(
-    () => getQuestionNumbersForParts(exam.structure.listeningParts),
-    [exam.structure.listeningParts]
+    () => getQuestionNumbersForParts(structure.listeningParts),
+    [structure.listeningParts]
   );
   const rNums = useMemo(
-    () => getQuestionNumbersForParts(exam.structure.readingParts),
-    [exam.structure.readingParts]
+    () => getQuestionNumbersForParts(structure.readingParts),
+    [structure.readingParts]
   );
 
-  const lFilled = lNums.filter(
-    (q) => (exam.answerKey.listening[q]?.acceptableAnswers?.length ?? 0) > 0
-  ).length;
-  const rFilled = rNums.filter(
-    (q) => (exam.answerKey.reading[q]?.acceptableAnswers?.length ?? 0) > 0
-  ).length;
+  const lFilled = useMemo(
+    () => lNums.filter((q) => (answerKey.listening[q]?.acceptableAnswers?.length ?? 0) > 0).length,
+    [lNums, answerKey.listening]
+  );
+  const rFilled = useMemo(
+    () => rNums.filter((q) => (answerKey.reading[q]?.acceptableAnswers?.length ?? 0) > 0).length,
+    [rNums, answerKey.reading]
+  );
 
-  const analysis = useMemo(() => analyzeAnswerKey(exam), [exam]);
+  const analysis = useMemo(
+    () =>
+      analyzeAnswerKey({
+        id: examId,
+        name: '',
+        status: 'draft',
+        createdAt: '',
+        updatedAt: '',
+        publishedAt: null,
+        pdf: null,
+        pdfPreviewVerified: false,
+        audio: { mode: 'separate', parts: {}, continuousFile: null, segments: {} as never },
+        structure,
+        answerKey,
+        session: {
+          accessCode: '',
+          durationMinutes: 110,
+          availableFrom: null,
+          availableUntil: null,
+          isOpen: false,
+          accessMode: 'open',
+          allowedStudentIds: [],
+        },
+      }),
+    [examId, structure, answerKey]
+  );
   const nonMissingIssues = useMemo(
     () => analysis.issues.filter((i) => i.kind !== 'missing'),
     [analysis.issues]
   );
 
-  // Map issues quickly by `${section}_${qNum}` for highlighting cells in the grid
-  const issuesByQuestion = useMemo(() => {
-    const map = new Map<string, AnswerAnalysisIssue[]>();
+  // Map first non-missing issue warning per `${section}_${qNum}` for cell highlighting
+  const warningByQuestion = useMemo(() => {
+    const map = new Map<string, string>();
     for (const issue of analysis.issues) {
-      if (issue.questionNumber <= 0) continue;
+      if (issue.questionNumber <= 0 || issue.kind === 'missing') continue;
       const key = `${issue.section}_${issue.questionNumber}`;
-      const list = map.get(key) ?? [];
-      list.push(issue);
-      map.set(key, list);
+      if (!map.has(key)) map.set(key, issue.kind);
     }
     return map;
   }, [analysis.issues]);
 
-  const updateAnswer = (
-    sec: 'listening' | 'reading',
-    qNum: number,
-    rawInput: string
-  ) => {
-    const acceptableAnswers = expandAcceptableAnswerVariants(rawInput);
+  const updateAnswer = useCallback(
+    (sec: 'listening' | 'reading', qNum: number, rawInput: string) => {
+      const latestKey = answerKeyRef.current;
+      const acceptableAnswers = expandAcceptableAnswerVariants(rawInput);
 
-    const nextSec = { ...exam.answerKey[sec] };
-    if (acceptableAnswers.length === 0) {
-      delete nextSec[qNum];
-    } else {
-      nextSec[qNum] = {
-        acceptableAnswers,
-        rawText: normalizeHomoglyphs(rawInput),
-        confidence: 'high',
+      const nextSec = { ...latestKey[sec] };
+      if (acceptableAnswers.length === 0) {
+        delete nextSec[qNum];
+      } else {
+        nextSec[qNum] = {
+          acceptableAnswers,
+          rawText: normalizeHomoglyphs(rawInput),
+          confidence: 'high',
+        };
+      }
+
+      const nextDuplicates = (latestKey.duplicateFlags ?? []).filter(
+        (d) => !(d.section === sec && d.questionNumber === qNum)
+      );
+
+      onSaveAnswerKeyRef.current({
+        ...latestKey,
+        [sec]: nextSec,
+        duplicateFlags: nextDuplicates,
+        verified: false,
+        verifiedAt: null,
+        source: latestKey.source ?? 'manual',
+      });
+    },
+    []
+  );
+
+  const setSingleOption = useCallback(
+    (sec: 'listening' | 'reading', qNum: number, opt: string) => {
+      const latestKey = answerKeyRef.current;
+      const nextSec = {
+        ...latestKey[sec],
+        [qNum]: {
+          acceptableAnswers: [opt],
+          rawText: opt,
+          confidence: 'high' as const,
+        },
       };
-    }
+      const nextDuplicates = (latestKey.duplicateFlags ?? []).filter(
+        (d) => !(d.section === sec && d.questionNumber === qNum)
+      );
 
-    const nextDuplicates = (exam.answerKey.duplicateFlags ?? []).filter(
-      (d) => !(d.section === sec && d.questionNumber === qNum)
-    );
-
-    onSaveAnswerKey({
-      ...exam.answerKey,
-      [sec]: nextSec,
-      duplicateFlags: nextDuplicates,
-      verified: false,
-      verifiedAt: null,
-      source: exam.answerKey.source ?? 'manual',
-    });
-  };
-
-  const setSingleOption = (sec: 'listening' | 'reading', qNum: number, opt: string) => {
-    const nextSec = {
-      ...exam.answerKey[sec],
-      [qNum]: {
-        acceptableAnswers: [opt],
-        rawText: opt,
-        confidence: 'high' as const,
-      },
-    };
-    const nextDuplicates = (exam.answerKey.duplicateFlags ?? []).filter(
-      (d) => !(d.section === sec && d.questionNumber === qNum)
-    );
-
-    onSaveAnswerKey({
-      ...exam.answerKey,
-      [sec]: nextSec,
-      duplicateFlags: nextDuplicates,
-      verified: false,
-      verifiedAt: null,
-      source: exam.answerKey.source ?? 'manual',
-    });
-  };
+      onSaveAnswerKeyRef.current({
+        ...latestKey,
+        [sec]: nextSec,
+        duplicateFlags: nextDuplicates,
+        verified: false,
+        verifiedAt: null,
+        source: latestKey.source ?? 'manual',
+      });
+    },
+    []
+  );
 
   const confirmUncertainEntry = (sec: 'listening' | 'reading', qNum: number) => {
-    const existing = exam.answerKey[sec][qNum];
+    const existing = answerKey[sec][qNum];
     if (!existing) return;
     onSaveAnswerKey({
-      ...exam.answerKey,
+      ...answerKey,
       [sec]: {
-        ...exam.answerKey[sec],
+        ...answerKey[sec],
         [qNum]: {
           ...existing,
           confidence: 'high',
@@ -180,11 +393,11 @@ export const AnswerKeySection: React.FC<AnswerKeySectionProps> = ({
   };
 
   const dismissDuplicateFlag = (sec: 'listening' | 'reading', qNum: number) => {
-    const nextDuplicates = (exam.answerKey.duplicateFlags ?? []).filter(
+    const nextDuplicates = (answerKey.duplicateFlags ?? []).filter(
       (d) => !(d.section === sec && d.questionNumber === qNum)
     );
     onSaveAnswerKey({
-      ...exam.answerKey,
+      ...answerKey,
       duplicateFlags: nextDuplicates,
       verified: false,
       verifiedAt: null,
@@ -203,17 +416,17 @@ export const AnswerKeySection: React.FC<AnswerKeySectionProps> = ({
     if (values.length === 0) return;
 
     const targetSec = {
-      ...exam.answerKey[chosen.section],
+      ...answerKey[chosen.section],
       [chosen.questionNumber]: {
         acceptableAnswers: values,
         rawText: item.rawText,
         confidence: 'high' as const,
       },
     };
-    const nextUnmapped = (exam.answerKey.unmappedItems ?? []).filter((u) => u.id !== item.id);
+    const nextUnmapped = (answerKey.unmappedItems ?? []).filter((u) => u.id !== item.id);
 
     await onSaveAnswerKey({
-      ...exam.answerKey,
+      ...answerKey,
       [chosen.section]: targetSec,
       unmappedItems: nextUnmapped,
       verified: false,
@@ -222,9 +435,9 @@ export const AnswerKeySection: React.FC<AnswerKeySectionProps> = ({
   };
 
   const handleDismissUnmapped = async (itemId: string) => {
-    const nextUnmapped = (exam.answerKey.unmappedItems ?? []).filter((u) => u.id !== itemId);
+    const nextUnmapped = (answerKey.unmappedItems ?? []).filter((u) => u.id !== itemId);
     await onSaveAnswerKey({
-      ...exam.answerKey,
+      ...answerKey,
       unmappedItems: nextUnmapped,
       verified: false,
       verifiedAt: null,
@@ -232,89 +445,169 @@ export const AnswerKeySection: React.FC<AnswerKeySectionProps> = ({
   };
 
   const parsedPastePreview = useMemo(
-    () => parsePastedAnswers(pasteText, pasteTarget),
-    [pasteText, pasteTarget]
+    () => parsePastedAnswers(deferredPasteText, pasteTarget),
+    [deferredPasteText, pasteTarget]
   );
 
   const handleApplyPaste = async () => {
-    const nextListening = { ...exam.answerKey.listening, ...parsedPastePreview.listening };
-    const nextReading = { ...exam.answerKey.reading, ...parsedPastePreview.reading };
+    const immediateParsed = parsePastedAnswers(pasteText, pasteTarget);
+    const nextListening = { ...answerKey.listening, ...immediateParsed.listening };
+    const nextReading = { ...answerKey.reading, ...immediateParsed.reading };
 
     await onSaveAnswerKey({
-      ...exam.answerKey,
+      ...answerKey,
       listening: nextListening,
       reading: nextReading,
-      duplicateFlags: parsedPastePreview.duplicateFlags,
-      unmappedItems: parsedPastePreview.unmappedItems,
+      duplicateFlags: immediateParsed.duplicateFlags,
+      unmappedItems: immediateParsed.unmappedItems,
       verified: false,
       verifiedAt: null,
       source: 'pasted',
     });
 
     const extraNotes: string[] = [];
-    if (parsedPastePreview.duplicateFlags.length > 0) {
-      extraNotes.push(`${parsedPastePreview.duplicateFlags.length} duplicate(s) flagged`);
+    if (immediateParsed.duplicateFlags.length > 0) {
+      extraNotes.push(`${immediateParsed.duplicateFlags.length} duplicate(s) flagged`);
     }
-    if (parsedPastePreview.unmappedItems.length > 0) {
-      extraNotes.push(`${parsedPastePreview.unmappedItems.length} unmapped line(s)`);
+    if (immediateParsed.unmappedItems.length > 0) {
+      extraNotes.push(`${immediateParsed.unmappedItems.length} unmapped line(s)`);
     }
 
     setOcrNotice(
-      `Distributed ${parsedPastePreview.parsedCount} answers into the verification grid${
+      `Distributed ${immediateParsed.parsedCount} answers into the verification grid${
         extraNotes.length ? ` (${extraNotes.join(', ')}).` : '.'
       }`
     );
     setMethod('manual');
   };
 
-  const handleOcrExtract = async (file?: File, useExamPdf?: boolean) => {
-    setOcrError(null);
-    setOcrNotice(null);
-    setLastOcrPayload({ file, useExamPdf });
-    setOcrStage(file ? 'uploading' : 'ocr');
-    setOcrByteProgress(
-      file ? { percent: 0, loadedBytes: 0, totalBytes: file.size } : null
-    );
-
-    const stageTimers: number[] = [];
-    const scheduleStageTransitions = () => {
-      stageTimers.push(window.setTimeout(() => setOcrStage((s) => (s === 'uploading' || s === 'ocr' ? 'recognizing' : s)), 1800));
-      stageTimers.push(window.setTimeout(() => setOcrStage((s) => (s === 'recognizing' ? 'mapping' : s)), 3800));
-    };
-
-    if (!file) {
-      scheduleStageTransitions();
+  const handleOcrExtract = async (
+    file?: File,
+    useExamPdf?: boolean,
+    retryUploadedFilename?: string
+  ) => {
+    if (ocrInFlightRef.current) {
+      setOcrError('Answer key upload or extraction is already in progress.');
+      return;
     }
 
+    if (file) {
+      const validationErr = validateAnswerKeyFile(file);
+      if (validationErr) {
+        setOcrError(validationErr);
+        return;
+      }
+    }
+
+    ocrInFlightRef.current = true;
+    setOcrError(null);
+    setOcrNotice(null);
+
+    let targetUploadedFilename = retryUploadedFilename;
+
     try {
-      const result = await extractAnswerKeyViaOcr(exam.id, file, useExamPdf, (info) => {
-        setOcrByteProgress(info);
-        if (info.percent >= 100) {
-          setOcrStage('ocr');
-          scheduleStageTransitions();
+      // Step 1: Fast file transfer only (if uploading a new file)
+      if (file) {
+        setLastOcrPayload({ file });
+        setOcrStage('waiting');
+        setOcrByteProgress({ percent: 0, loadedBytes: 0, totalBytes: file.size });
+
+        const sig = `${file.name}:${file.size}:${file.lastModified}`;
+        const uploadId =
+          activeAkUploadIdRef.current?.sig === sig
+            ? activeAkUploadIdRef.current.id
+            : generateUploadId('ak');
+        activeAkUploadIdRef.current = { sig, id: uploadId };
+
+        setOcrStage('uploading');
+        let uploadedMeta: UploadedAnswerKeyFile;
+        try {
+          uploadedMeta = await uploadAnswerKeyFile(
+            examId,
+            file,
+            (info) => setOcrByteProgress(info),
+            uploadId
+          );
+        } catch (err) {
+          if (err instanceof HttpStatusError && err.status === 404 && onEnsureExamOnServer) {
+            await onEnsureExamOnServer();
+            uploadedMeta = await uploadAnswerKeyFile(
+              examId,
+              file,
+              (info) => setOcrByteProgress(info),
+              uploadId
+            );
+          } else {
+            throw err;
+          }
         }
-      });
 
-      stageTimers.forEach((t) => window.clearTimeout(t));
-      setOcrStage('mapping');
+        activeAkUploadIdRef.current = null;
+        targetUploadedFilename = uploadedMeta.filename;
+        setUploadedAkFile(uploadedMeta);
+        setOcrStage('uploaded');
+        setOcrByteProgress({ percent: 100, loadedBytes: file.size, totalBytes: file.size });
+        setLastOcrPayload({ uploadedFilename: uploadedMeta.filename });
 
-      const mergeEntries = (
-        base: Record<number, AnswerEntry>,
-        incoming: Record<number, AnswerEntry>
-      ) => ({ ...base, ...incoming });
+        await cacheLocalExamBlob(
+          examId,
+          uploadedMeta.fileId,
+          uploadedMeta.mimeType,
+          file
+        );
+      } else if (useExamPdf) {
+        setLastOcrPayload({ useExamPdf: true });
+        setOcrByteProgress(null);
+        await onEnsurePdfReady?.();
+      } else if (targetUploadedFilename) {
+        setLastOcrPayload({ uploadedFilename: targetUploadedFilename });
+        setOcrByteProgress(null);
+      }
 
-      await onSaveAnswerKey({
-        ...exam.answerKey,
-        listening: mergeEntries(exam.answerKey.listening, result.listening),
-        reading: mergeEntries(exam.answerKey.reading, result.reading),
-        duplicateFlags: result.duplicateFlags,
-        unmappedItems: result.unmappedItems,
-        verified: false,
-        verifiedAt: null,
-        source: result.source,
-      });
+      // Step 2: OCR extraction (decoupled from upload; retryable without re-uploading file)
+      setOcrStage('processing');
+      let result;
+      try {
+        result = await extractAnswerKeyViaOcr(examId, {
+          uploadedFilename: targetUploadedFilename,
+          useExamPdf,
+        });
+      } catch (ocrErr) {
+        setOcrStage('failed');
+        const msg = ocrErr instanceof Error ? ocrErr.message : 'OCR extraction failed.';
+        setOcrError(
+          targetUploadedFilename
+            ? `File uploaded successfully, but OCR processing failed: ${msg}`
+            : `OCR processing failed: ${msg}`
+        );
+        return;
+      }
 
-      setOcrStage('verification');
+      // Step 3: Persist extracted answers cleanly using latest answerKey ref
+      setOcrStage('saving');
+      try {
+        const latestKey = answerKeyRef.current;
+        await onSaveAnswerKeyRef.current({
+          ...latestKey,
+          listening: { ...latestKey.listening, ...result.listening },
+          reading: { ...latestKey.reading, ...result.reading },
+          duplicateFlags: result.duplicateFlags,
+          unmappedItems: result.unmappedItems,
+          verified: false,
+          verifiedAt: null,
+          source: result.source,
+        });
+      } catch (saveErr) {
+        setOcrStage('failed');
+        setOcrError(
+          `OCR extracted ${result.extractedCount} answers, but saving failed: ${
+            saveErr instanceof Error ? saveErr.message : 'Unknown save error'
+          }`
+        );
+        return;
+      }
+
+      setOcrStage('ready');
       const flagsSummary: string[] = [];
       if (result.duplicateFlags.length > 0) {
         flagsSummary.push(`${result.duplicateFlags.length} duplicate(s)`);
@@ -324,7 +617,7 @@ export const AnswerKeySection: React.FC<AnswerKeySectionProps> = ({
       }
 
       setOcrNotice(
-        `Extracted ${result.extractedCount} answers via ${
+        `Uploaded and extracted ${result.extractedCount} answers via ${
           result.source === 'ocr_image' ? 'Image OCR' : 'PDF OCR'
         }${
           flagsSummary.length ? ` (${flagsSummary.join(', ')} flagged below)` : ''
@@ -332,9 +625,10 @@ export const AnswerKeySection: React.FC<AnswerKeySectionProps> = ({
       );
       setMethod('manual');
     } catch (err) {
-      stageTimers.forEach((t) => window.clearTimeout(t));
-      setOcrStage('idle');
-      setOcrError(err instanceof Error ? err.message : 'OCR extraction failed.');
+      setOcrStage('failed');
+      setOcrError(err instanceof Error ? err.message : 'Answer key upload failed.');
+    } finally {
+      ocrInFlightRef.current = false;
     }
   };
 
@@ -343,26 +637,43 @@ export const AnswerKeySection: React.FC<AnswerKeySectionProps> = ({
     nonMissingIssues.length === 0;
 
   const handleVerifyToggle = async () => {
-    if (!exam.answerKey.verified && !canVerify) return;
+    if (!answerKey.verified && !canVerify) return;
     await onSaveAnswerKey({
-      ...exam.answerKey,
-      verified: !exam.answerKey.verified,
-      verifiedAt: !exam.answerKey.verified ? new Date().toISOString() : null,
+      ...answerKey,
+      verified: !answerKey.verified,
+      verifiedAt: !answerKey.verified ? new Date().toISOString() : null,
     });
   };
 
   const partsToRender =
     activeSection === 'listening'
-      ? exam.structure.listeningParts
-      : exam.structure.readingParts;
+      ? structure.listeningParts
+      : structure.readingParts;
+
+  const sectionMetaMap = useMemo(
+    () => buildQuestionMetaMap(partsToRender),
+    [partsToRender]
+  );
 
   const ocrBusy =
+    ocrStage === 'waiting' ||
     ocrStage === 'uploading' ||
-    ocrStage === 'ocr' ||
-    ocrStage === 'recognizing' ||
-    ocrStage === 'mapping';
+    ocrStage === 'uploaded' ||
+    ocrStage === 'processing' ||
+    ocrStage === 'saving';
 
-  const currentStageIndex = OCR_STAGES.findIndex((s) => s.id === ocrStage);
+  const currentStageIndex =
+    ocrStage === 'waiting' || ocrStage === 'uploading'
+      ? 0
+      : ocrStage === 'uploaded' || ocrStage === 'processing'
+      ? 1
+      : ocrStage === 'saving'
+      ? 2
+      : ocrStage === 'ready'
+      ? 3
+      : uploadedAkFile
+      ? 1
+      : 0;
 
   return (
     <section className="bg-white border border-neutral-200 rounded-xl p-6 space-y-5">
@@ -382,15 +693,15 @@ export const AnswerKeySection: React.FC<AnswerKeySectionProps> = ({
           </span>
           <button
             type="button"
-            disabled={!exam.answerKey.verified && !canVerify}
+            disabled={!answerKey.verified && !canVerify}
             onClick={handleVerifyToggle}
             title={
-              !canVerify && !exam.answerKey.verified
+              !canVerify && !answerKey.verified
                 ? 'Resolve all missing or flagged issues in the analyzer before verifying.'
                 : undefined
             }
             className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap ${
-              exam.answerKey.verified
+              answerKey.verified
                 ? 'bg-emerald-50 border-emerald-300 text-emerald-800 hover:bg-emerald-100'
                 : canVerify
                 ? 'bg-amber-600 border-amber-600 text-white hover:bg-amber-700'
@@ -398,7 +709,7 @@ export const AnswerKeySection: React.FC<AnswerKeySectionProps> = ({
             }`}
           >
             <ShieldCheck className="w-3.5 h-3.5" />
-            {exam.answerKey.verified ? 'Answer Key Verified' : 'Verify Answer Key'}
+            {answerKey.verified ? 'Answer Key Verified' : 'Verify Answer Key'}
           </button>
         </div>
       </div>
@@ -449,10 +760,18 @@ export const AnswerKeySection: React.FC<AnswerKeySectionProps> = ({
           {lastOcrPayload && (
             <button
               type="button"
-              onClick={() => handleOcrExtract(lastOcrPayload.file, lastOcrPayload.useExamPdf)}
-              className="inline-flex items-center gap-1 px-2.5 py-1 bg-white border border-red-300 rounded font-medium text-red-800 hover:bg-red-100 whitespace-nowrap"
+              disabled={ocrBusy}
+              onClick={() =>
+                handleOcrExtract(
+                  lastOcrPayload.file,
+                  lastOcrPayload.useExamPdf,
+                  lastOcrPayload.uploadedFilename
+                )
+              }
+              className="inline-flex items-center gap-1 px-2.5 py-1 bg-white border border-red-300 rounded font-medium text-red-800 hover:bg-red-100 whitespace-nowrap disabled:opacity-50"
             >
-              <RefreshCw className="w-3 h-3" /> Retry OCR
+              <RefreshCw className="w-3 h-3" />{' '}
+              {lastOcrPayload.uploadedFilename ? 'Retry OCR' : 'Retry'}
             </button>
           )}
         </div>
@@ -465,14 +784,13 @@ export const AnswerKeySection: React.FC<AnswerKeySectionProps> = ({
         </div>
       )}
 
-      {/* 5-Stage OCR Progress Stepper */}
+      {/* Decoupled Answer-Key Upload + OCR + Save Stepper */}
       {ocrStage !== 'idle' && (
         <div className="p-4 border border-neutral-200 bg-neutral-50/70 rounded-xl space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-semibold text-neutral-900">
-              {ocrStage === 'verification'
-                ? 'Answer Sheet Processing Complete — Ready for Verification'
-                : 'Processing Answer Key...'}
+              {STAGE_LABEL_TEXT[ocrStage]}
+              {uploadedAkFile ? ` · ${uploadedAkFile.originalName}` : ''}
             </span>
             {ocrByteProgress && (
               <span className="font-mono tabular-nums text-neutral-600">
@@ -482,17 +800,24 @@ export const AnswerKeySection: React.FC<AnswerKeySectionProps> = ({
             )}
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-            {OCR_STAGES.map((st, idx) => {
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            {OCR_STAGE_STEPS.map((st, idx) => {
               const isDone =
-                ocrStage === 'verification' ? true : idx < currentStageIndex;
+                ocrStage === 'ready'
+                  ? true
+                  : ocrStage === 'failed'
+                  ? idx < currentStageIndex
+                  : idx < currentStageIndex;
+              const isFailedStep = ocrStage === 'failed' && idx === currentStageIndex;
               const isActive =
-                ocrStage !== 'verification' && idx === currentStageIndex;
+                ocrStage !== 'ready' && ocrStage !== 'failed' && idx === currentStageIndex;
               return (
                 <div
                   key={st.id}
                   className={`px-2.5 py-2 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 transition-colors ${
-                    isDone
+                    isFailedStep
+                      ? 'bg-red-50 border-red-300 text-red-800 font-semibold'
+                      : isDone
                       ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                       : isActive
                       ? 'bg-amber-50 border-amber-300 text-amber-900 font-semibold'
@@ -501,6 +826,8 @@ export const AnswerKeySection: React.FC<AnswerKeySectionProps> = ({
                 >
                   {isDone ? (
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  ) : isFailedStep ? (
+                    <AlertCircle className="w-3.5 h-3.5 text-red-600 shrink-0" />
                   ) : (
                     <span
                       className={`w-2 h-2 rounded-full shrink-0 ${
@@ -561,7 +888,7 @@ export const AnswerKeySection: React.FC<AnswerKeySectionProps> = ({
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
-                {exam.pdf && (
+                {hasExamPdf && (
                   <button
                     type="button"
                     disabled={ocrBusy}
@@ -737,12 +1064,12 @@ export const AnswerKeySection: React.FC<AnswerKeySectionProps> = ({
         )}
 
         {/* Unmapped items with inline assignment */}
-        {(exam.answerKey.unmappedItems?.length ?? 0) > 0 && (
+        {(answerKey.unmappedItems?.length ?? 0) > 0 && (
           <div className="space-y-2 pt-1">
             <div className="text-[11px] font-semibold text-amber-950">
-              Unmapped Extracted Lines ({exam.answerKey.unmappedItems!.length}) — Assign to a Question or Dismiss:
+              Unmapped Extracted Lines ({answerKey.unmappedItems!.length}) — Assign to a Question or Dismiss:
             </div>
-            {exam.answerKey.unmappedItems!.map((item) => {
+            {answerKey.unmappedItems!.map((item) => {
               const draft = unmapAssign[item.id] ?? {
                 section: item.suggestedSection ?? 'listening',
                 questionNumber: item.suggestedQuestion ?? 1,
@@ -888,98 +1215,26 @@ export const AnswerKeySection: React.FC<AnswerKeySectionProps> = ({
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                         {qList.map((qNum) => {
-                          const entry = exam.answerKey[activeSection][qNum];
-                          const current = entry?.acceptableAnswers ?? [];
-                          const displayValue = entry?.rawText || current.join(' / ');
-                          const qGroup = getQuestionGroupForNumber(partsToRender, qNum);
-                          const qType = qGroup?.questionType ?? part.questionType;
-                          const opts = getPartOptionsForQuestion(partsToRender, qNum);
-                          const optLabels = getOptionLabelsForQuestion(partsToRender, qNum);
-                          const qIssues = issuesByQuestion.get(`${activeSection}_${qNum}`) ?? [];
-                          const hasWarning = qIssues.some((i) => i.kind !== 'missing');
-
-                          const showQuickButtons =
-                            (qType === 'multiple_choice' ||
-                              qType === 'true_false' ||
-                              qType === 'tfni' ||
-                              qType === 'matching') &&
-                            opts.length > 0 &&
-                            opts.length <= 4;
+                          const entry = answerKey[activeSection][qNum];
+                          const meta = sectionMetaMap.get(qNum);
+                          const qType = meta?.questionType ?? part.questionType;
+                          const opts = meta?.options ?? ['A', 'B', 'C', 'D'];
+                          const optLabels = meta?.optionLabels;
+                          const warningKind = warningByQuestion.get(`${activeSection}_${qNum}`);
 
                           return (
-                            <div
-                              key={qNum}
-                              className={`p-2 border rounded-md space-y-1 ${
-                                hasWarning
-                                  ? 'border-amber-400 bg-amber-50/40'
-                                  : 'border-neutral-200 bg-neutral-50/40'
-                              }`}
-                            >
-                              <div className="flex items-center gap-2">
-                                <span className="w-6 text-xs font-mono font-semibold text-neutral-700 tabular-nums shrink-0">
-                                  {qNum}.
-                                </span>
-
-                                {showQuickButtons ? (
-                                  <div className="flex items-center gap-1 flex-1">
-                                    {opts.map((opt) => {
-                                      const active = current.some(
-                                        (a) => a.toUpperCase() === opt.toUpperCase()
-                                      );
-                                      const labelSuffix = optLabels?.[opt];
-                                      return (
-                                        <button
-                                          key={opt}
-                                          type="button"
-                                          title={labelSuffix ? `${opt} · ${labelSuffix}` : opt}
-                                          onClick={() => setSingleOption(activeSection, qNum, opt)}
-                                          className={`flex-1 py-1 px-1 rounded text-xs font-semibold border transition-colors truncate ${
-                                            active
-                                              ? 'bg-amber-600 border-amber-600 text-white'
-                                              : 'bg-white border-neutral-200 text-neutral-700 hover:border-neutral-400'
-                                          }`}
-                                        >
-                                          {opt}
-                                          {labelSuffix && (
-                                            <span className="ml-1 text-[10px] font-normal opacity-80">
-                                              {labelSuffix === 'No Information'
-                                                ? 'NI'
-                                                : labelSuffix}
-                                            </span>
-                                          )}
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                ) : (
-                                  <input
-                                    type="text"
-                                    value={displayValue}
-                                    onChange={(e) =>
-                                      updateAnswer(activeSection, qNum, e.target.value)
-                                    }
-                                    placeholder={
-                                      qType === 'matching'
-                                        ? `e.g. ${opts[0] ?? 'A'}`
-                                        : 'answer1 / answer2'
-                                    }
-                                    aria-label={`Answer key for ${activeSection} question ${qNum}`}
-                                    className="flex-1 min-w-0 px-2 py-1 text-xs font-mono bg-white border border-neutral-200 rounded focus:outline-none focus:border-amber-600"
-                                  />
-                                )}
-                              </div>
-
-                              {current.length > 1 && !showQuickButtons && (
-                                <div className="pl-8 text-[10px] font-mono text-neutral-500 truncate">
-                                  Accepts: {current.join(' · ')}
-                                </div>
-                              )}
-                              {hasWarning && (
-                                <div className="pl-8 text-[10px] text-amber-800 font-medium">
-                                  {qIssues.find((i) => i.kind !== 'missing')?.kind.replace('_', ' ')}
-                                </div>
-                              )}
-                            </div>
+                            <AnswerKeyQuestionCell
+                              key={`${activeSection}_${qNum}`}
+                              section={activeSection}
+                              qNum={qNum}
+                              entry={entry}
+                              qType={qType}
+                              opts={opts}
+                              optLabels={optLabels}
+                              warningKind={warningKind}
+                              onUpdateAnswer={updateAnswer}
+                              onSetSingleOption={setSingleOption}
+                            />
                           );
                         })}
                       </div>
@@ -993,4 +1248,4 @@ export const AnswerKeySection: React.FC<AnswerKeySectionProps> = ({
       </div>
     </section>
   );
-};
+});

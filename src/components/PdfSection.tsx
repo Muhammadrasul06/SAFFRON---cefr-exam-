@@ -17,33 +17,71 @@ import {
   resolvePdfPageSelection,
 } from '../utils/examUtils';
 import {
+  HttpStatusError,
   analyzePdfStructure,
+  generateUploadId,
   inspectPdfFile,
   uploadExamPdf,
   type UploadByteProgress,
 } from '../utils/api';
+import { cacheLocalExamBlob } from '../lib/firestoreStore';
 import { PdfViewer } from './PdfViewer';
+import { BufferedNumberInput } from './BufferedInputs';
 
 interface PdfSectionProps {
-  exam: Examination;
-  onExamUpdated: (exam: Examination) => void;
-  onSavePdfMeta: (nextPdf: PdfMetadata) => Promise<void>;
+  examId: string;
+  pdf: PdfMetadata | null;
+  onPersistPdfExam: (
+    serverExam: Examination,
+    options?: { assetField?: 'pdf' | 'structure'; removedFileIds?: string[] }
+  ) => Promise<Examination>;
+  onEnsurePdfReady: () => Promise<void>;
+  onEnsureExamOnServer?: () => Promise<void>;
+  onSavePdfMeta: (nextPdf: PdfMetadata) => void | Promise<void>;
+  onUploadActivityChange?: (delta: number) => void;
 }
 
-export const PdfSection: React.FC<PdfSectionProps> = ({
-  exam,
-  onExamUpdated,
+type PdfUploadStatus =
+  | 'idle'
+  | 'waiting'
+  | 'uploading'
+  | 'uploaded'
+  | 'saving'
+  | 'ready'
+  | 'failed';
+
+type PdfAnalyzeStatus = 'idle' | 'processing' | 'ready' | 'failed';
+
+const UPLOAD_STAGE_LABELS: Record<PdfUploadStatus, string> = {
+  idle: '',
+  waiting: 'Waiting to upload',
+  uploading: 'Uploading',
+  uploaded: 'Uploaded successfully',
+  saving: 'Saving file reference',
+  ready: 'Ready',
+  failed: 'Failed',
+};
+
+export const PdfSection: React.FC<PdfSectionProps> = React.memo(({
+  examId,
+  pdf,
+  onPersistPdfExam,
+  onEnsurePdfReady,
+  onEnsureExamOnServer,
   onSavePdfMeta,
+  onUploadActivityChange,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [dragging, setDragging] = useState(false);
+  const uploadInFlightRef = useRef<boolean>(false);
+  const activeUploadIdRef = useRef<{ sig: string; id: string } | null>(null);
 
-  const [uploadStage, setUploadStage] = useState<
-    'idle' | 'inspecting' | 'uploading' | 'uploaded' | 'analyzing' | 'done'
-  >('idle');
+  const [dragging, setDragging] = useState(false);
+  const [uploadStatus, setUploadStatus] = useState<PdfUploadStatus>('idle');
+  const [analyzeStatus, setAnalyzeStatus] = useState<PdfAnalyzeStatus>('idle');
   const [inspectProgress, setInspectProgress] = useState<{ current: number; total: number } | null>(null);
   const [byteProgress, setByteProgress] = useState<UploadByteProgress | null>(null);
   const [structureNotice, setStructureNotice] = useState<string | null>(null);
+  const [structureError, setStructureError] = useState<string | null>(null);
 
   const [error, setError] = useState<string | null>(null);
   const [lastFailedFile, setLastFailedFile] = useState<File | null>(null);
@@ -54,76 +92,162 @@ export const PdfSection: React.FC<PdfSectionProps> = ({
   >('none');
 
   const selection = useMemo(
-    () => (exam.pdf ? resolvePdfPageSelection(exam.pdf) : null),
-    [exam.pdf]
+    () => (pdf ? resolvePdfPageSelection(pdf) : null),
+    [pdf]
   );
 
   const pageBadges = useMemo(
-    () => (exam.pdf ? getPageRoleMap(exam.pdf) : {}),
-    [exam.pdf]
+    () => (pdf ? getPageRoleMap(pdf) : {}),
+    [pdf]
   );
 
   const handleRunStructureRecognition = async () => {
-    setError(null);
+    if (analyzeStatus === 'processing') return;
+    setStructureError(null);
     setStructureNotice(null);
-    setUploadStage('analyzing');
+    setAnalyzeStatus('processing');
     try {
-      const res = await analyzePdfStructure(exam.id);
-      onExamUpdated(res.exam);
-      setUploadStage('done');
+      await onEnsurePdfReady();
+      const res = await analyzePdfStructure(examId);
+      await onPersistPdfExam(res.exam, { assetField: 'structure' });
+      setAnalyzeStatus('ready');
       setStructureNotice(
         'Detected Listening/Reading parts, mixed question formats, and page classifications from the PDF.'
       );
     } catch (err) {
-      setUploadStage('uploaded');
-      setError(err instanceof Error ? err.message : 'PDF structure recognition failed.');
+      setAnalyzeStatus('failed');
+      setStructureError(
+        err instanceof Error ? err.message : 'PDF structure recognition failed.'
+      );
     }
   };
 
   const handleFile = async (file: File) => {
-    if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
-      setError('Please select a valid PDF file.');
+    if (uploadInFlightRef.current) {
+      setError('A PDF upload is already in progress. Please wait for it to finish.');
       return;
     }
 
+    if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
+      setError('Please select a valid PDF file (.pdf).');
+      return;
+    }
+    if (file.size <= 0) {
+      setError('Selected PDF file is empty (0 bytes).');
+      return;
+    }
+    if (file.size > 150 * 1024 * 1024) {
+      setError('PDF exceeds the 150 MB upload limit.');
+      return;
+    }
+
+    const sig = `${file.name}:${file.size}:${file.lastModified}`;
+    const uploadId =
+      activeUploadIdRef.current?.sig === sig
+        ? activeUploadIdRef.current.id
+        : generateUploadId('pdf');
+    activeUploadIdRef.current = { sig, id: uploadId };
+
+    uploadInFlightRef.current = true;
     setError(null);
     setStructureNotice(null);
+    setStructureError(null);
     setLastFailedFile(null);
-    setUploadStage('inspecting');
-    setInspectProgress({ current: 0, total: 1 });
+    setUploadStatus('waiting');
+    setAnalyzeStatus('idle');
+    setInspectProgress(null);
     setByteProgress({ percent: 0, loadedBytes: 0, totalBytes: file.size });
+    onUploadActivityChange?.(1);
 
+    const prevPdfFileId = pdf?.fileId;
+
+    let uploadedExam: Examination | null = null;
     try {
       const { totalPages } = await inspectPdfFile(file, (current, total) => {
         setInspectProgress({ current, total });
       });
 
-      setUploadStage('uploading');
-      const res = await uploadExamPdf(exam.id, file, totalPages, (info) => {
-        setByteProgress(info);
+      setUploadStatus('uploading');
+      let res: { exam: Examination };
+      try {
+        res = await uploadExamPdf(
+          examId,
+          file,
+          totalPages,
+          (info) => setByteProgress(info),
+          uploadId
+        );
+      } catch (err) {
+        if (err instanceof HttpStatusError && err.status === 404 && onEnsureExamOnServer) {
+          await onEnsureExamOnServer();
+          res = await uploadExamPdf(
+            examId,
+            file,
+            totalPages,
+            (info) => setByteProgress(info),
+            uploadId
+          );
+        } else {
+          throw err;
+        }
+      }
+
+      uploadedExam = res.exam;
+      setUploadStatus('uploaded');
+      setByteProgress({ percent: 100, loadedBytes: file.size, totalBytes: file.size });
+
+      if (res.exam.pdf) {
+        await cacheLocalExamBlob(examId, res.exam.pdf.fileId, 'application/pdf', file);
+      }
+
+      setUploadStatus('saving');
+      const removedIds =
+        prevPdfFileId && prevPdfFileId !== res.exam.pdf?.fileId ? [prevPdfFileId] : undefined;
+      const persisted = await onPersistPdfExam(res.exam, {
+        assetField: 'pdf',
+        removedFileIds: removedIds,
       });
 
-      onExamUpdated(res.exam);
       setPreviewPage(1);
-      setUploadStage('uploaded');
+      setUploadStatus('ready');
+      activeUploadIdRef.current = null;
+      uploadInFlightRef.current = false;
+      onUploadActivityChange?.(-1);
 
-      // Run non-blocking PDF structure & page classification automatically
-      setUploadStage('analyzing');
+      // Run optional structure & page classification separately after PDF upload is Ready
+      setAnalyzeStatus('processing');
       try {
-        const analyzed = await analyzePdfStructure(res.exam.id);
-        onExamUpdated(analyzed.exam);
-        setUploadStage('done');
+        const analyzed = await analyzePdfStructure(persisted.id);
+        await onPersistPdfExam(analyzed.exam, { assetField: 'structure' });
+        setAnalyzeStatus('ready');
         setStructureNotice(
           'PDF uploaded and analyzed: page roles and mixed question formats were extracted automatically.'
         );
-      } catch {
-        // Keep uploaded PDF intact even if OCR structure detection isn't configured
-        setUploadStage('uploaded');
+      } catch (ocrErr) {
+        // Never mark a successful PDF upload as failed when optional OCR fails
+        setAnalyzeStatus('failed');
+        setStructureError(
+          ocrErr instanceof Error
+            ? `PDF is saved and ready, but automatic format detection failed: ${ocrErr.message}`
+            : 'PDF is saved and ready, but automatic format detection failed.'
+        );
       }
+      return;
     } catch (err) {
       setLastFailedFile(file);
-      setUploadStage('idle');
-      setError(err instanceof Error ? err.message : 'PDF upload failed.');
+      setUploadStatus('failed');
+      setError(
+        uploadedExam
+          ? `PDF uploaded, but saving file reference failed: ${err instanceof Error ? err.message : 'Unknown error'}`
+          : err instanceof Error
+          ? err.message
+          : 'PDF upload failed.'
+      );
+    } finally {
+      if (uploadInFlightRef.current) {
+        uploadInFlightRef.current = false;
+        onUploadActivityChange?.(-1);
+      }
     }
   };
 
@@ -132,8 +256,8 @@ export const PdfSection: React.FC<PdfSectionProps> = ({
     startVal: number,
     endVal: number
   ) => {
-    if (!exam.pdf || !selection) return;
-    const max = exam.pdf.totalPages;
+    if (!pdf || !selection) return;
+    const max = pdf.totalPages;
     const start = Math.min(Math.max(1, startVal), max);
     const end = Math.min(Math.max(start, endVal), max);
 
@@ -151,13 +275,13 @@ export const PdfSection: React.FC<PdfSectionProps> = ({
     if (section === 'reading') nextSel.readingPages = rangePages;
     if (section === 'answerKey') nextSel.answerKeyPages = rangePages;
 
-    const synced = buildPdfSelectionUpdate(exam.pdf, nextSel);
-    onSavePdfMeta({ ...exam.pdf, ...synced });
+    const synced = buildPdfSelectionUpdate(pdf, nextSel);
+    onSavePdfMeta({ ...pdf, ...synced });
   };
 
   const handlePageClick = (page: number) => {
     setPreviewPage(page);
-    if (!exam.pdf || !selection || assignMode === 'none') return;
+    if (!pdf || !selection || assignMode === 'none') return;
 
     const currentlyRole = pageBadges[page] ?? 'excluded';
     const nextSel = {
@@ -178,14 +302,15 @@ export const PdfSection: React.FC<PdfSectionProps> = ({
       nextSel.answerKeyPages.push(page);
     }
 
-    const synced = buildPdfSelectionUpdate(exam.pdf, nextSel);
-    onSavePdfMeta({ ...exam.pdf, ...synced });
+    const synced = buildPdfSelectionUpdate(pdf, nextSel);
+    onSavePdfMeta({ ...pdf, ...synced });
   };
 
-  const isBusy =
-    uploadStage === 'inspecting' ||
-    uploadStage === 'uploading' ||
-    uploadStage === 'analyzing';
+  const isUploading =
+    uploadStatus === 'waiting' ||
+    uploadStatus === 'uploading' ||
+    uploadStatus === 'uploaded' ||
+    uploadStatus === 'saving';
 
   return (
     <section className="bg-white border border-neutral-200 rounded-xl p-6 space-y-5">
@@ -198,25 +323,25 @@ export const PdfSection: React.FC<PdfSectionProps> = ({
             Select individual pages for Listening and Reading. Answer-key and excluded pages are never shown to students.
           </p>
         </div>
-        {exam.pdf && (
+        {pdf && (
           <div className="flex flex-wrap items-center gap-2.5">
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 tabular-nums">
               <CheckCircle2 className="w-4 h-4" />
-              {exam.pdf.totalPages} pages · {formatFileSize(exam.pdf.size)}
+              {pdf.totalPages} pages · {formatFileSize(pdf.size)}
             </span>
             <button
               type="button"
               onClick={handleRunStructureRecognition}
-              disabled={isBusy}
+              disabled={isUploading || analyzeStatus === 'processing'}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-neutral-200 rounded-lg text-neutral-800 hover:bg-neutral-50 disabled:opacity-50 transition-colors whitespace-nowrap"
             >
               <ScanSearch className="w-3.5 h-3.5 text-amber-600" />
-              {uploadStage === 'analyzing' ? 'Analyzing PDF...' : 'Detect Pages & Formats'}
+              {analyzeStatus === 'processing' ? 'Processing Formats...' : 'Detect Pages & Formats'}
             </button>
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              disabled={isBusy}
+              disabled={isUploading}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-neutral-200 rounded-lg text-neutral-700 hover:bg-neutral-50 disabled:opacity-50 transition-colors whitespace-nowrap"
             >
               <RefreshCw className="w-3.5 h-3.5" />
@@ -263,16 +388,30 @@ export const PdfSection: React.FC<PdfSectionProps> = ({
         </div>
       )}
 
-      {/* Multi-Stage PDF Upload & Processing Progress */}
-      {uploadStage !== 'idle' && (
+      {structureError && (
+        <div className="flex items-center justify-between gap-3 p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 text-amber-700" />
+            <span>{structureError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={handleRunStructureRecognition}
+            disabled={analyzeStatus === 'processing'}
+            className="px-2.5 py-1 bg-white border border-amber-300 rounded font-medium text-amber-900 hover:bg-amber-100 whitespace-nowrap"
+          >
+            Retry Detection
+          </button>
+        </div>
+      )}
+
+      {/* Decoupled PDF Upload + Optional Processing Status */}
+      {uploadStatus !== 'idle' && (
         <div className="p-4 border border-neutral-200 bg-neutral-50/70 rounded-lg space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-semibold text-neutral-900">
-              {uploadStage === 'inspecting' && 'Step 1/3: Reading PDF pages...'}
-              {uploadStage === 'uploading' && 'Step 2/3: Uploading PDF file to storage...'}
-              {uploadStage === 'uploaded' && 'File uploaded · Ready for page configuration'}
-              {uploadStage === 'analyzing' && 'Step 3/3: Detecting question formats & page roles...'}
-              {uploadStage === 'done' && 'PDF upload and format recognition complete'}
+              {UPLOAD_STAGE_LABELS[uploadStatus]}
+              {analyzeStatus === 'processing' && ' · Processing question formats...'}
             </span>
             {byteProgress && (
               <span className="font-mono tabular-nums text-neutral-600">
@@ -284,54 +423,43 @@ export const PdfSection: React.FC<PdfSectionProps> = ({
           <div className="w-full h-1.5 bg-neutral-200 rounded-full overflow-hidden">
             <div
               className={`h-full transition-all duration-150 ${
-                uploadStage === 'done' || uploadStage === 'uploaded'
+                uploadStatus === 'failed'
+                  ? 'bg-red-500'
+                  : uploadStatus === 'ready'
                   ? 'bg-emerald-600'
                   : 'bg-amber-600'
               }`}
               style={{
-                width: `${
-                  uploadStage === 'inspecting' && inspectProgress
-                    ? Math.round((inspectProgress.current / Math.max(1, inspectProgress.total)) * 100)
-                    : byteProgress?.percent ?? 100
-                }%`,
+                width: `${byteProgress?.percent ?? (uploadStatus === 'ready' ? 100 : 0)}%`,
               }}
             />
           </div>
 
           <div className="flex flex-wrap items-center gap-4 text-[11px] text-neutral-600 tabular-nums">
             <span>
-              1. Extraction:{' '}
+              Upload:{' '}
               <strong>
-                {inspectProgress
-                  ? `${inspectProgress.current}/${inspectProgress.total} pages`
-                  : 'Complete'}
+                {UPLOAD_STAGE_LABELS[uploadStatus]}
+                {inspectProgress ? ` (${inspectProgress.total} pages)` : ''}
               </strong>
             </span>
             <span>
-              2. File Upload:{' '}
+              Format Detection:{' '}
               <strong>
-                {uploadStage === 'inspecting'
-                  ? 'Pending'
-                  : uploadStage === 'uploading'
-                  ? `${byteProgress?.percent ?? 0}%`
-                  : 'Complete'}
-              </strong>
-            </span>
-            <span>
-              3. Question Format OCR:{' '}
-              <strong>
-                {uploadStage === 'analyzing'
-                  ? 'Processing...'
-                  : uploadStage === 'done'
-                  ? 'Complete'
-                  : 'Optional / Ready'}
+                {analyzeStatus === 'processing'
+                  ? 'Processing'
+                  : analyzeStatus === 'ready'
+                  ? 'Ready'
+                  : analyzeStatus === 'failed'
+                  ? 'Failed (optional)'
+                  : 'Waiting'}
               </strong>
             </span>
           </div>
         </div>
       )}
 
-      {!exam.pdf ? (
+      {!pdf ? (
         <div
           onDragOver={(e) => {
             e.preventDefault();
@@ -379,7 +507,7 @@ export const PdfSection: React.FC<PdfSectionProps> = ({
                   Page Range Configuration
                 </h3>
                 <span className="text-[11px] text-neutral-500 tabular-nums">
-                  Total: {exam.pdf.totalPages} pages
+                  Total: {pdf.totalPages} pages
                 </span>
               </div>
 
@@ -392,32 +520,24 @@ export const PdfSection: React.FC<PdfSectionProps> = ({
                   </div>
                   <div className="flex items-center gap-1.5 text-xs">
                     <span className="text-neutral-500">Range</span>
-                    <input
-                      type="number"
+                    <BufferedNumberInput
                       min={1}
-                      max={exam.pdf.totalPages}
-                      value={exam.pdf.pageRanges.listening.start}
-                      onChange={(e) =>
-                        handleRangeApply(
-                          'listening',
-                          Number(e.target.value),
-                          exam.pdf!.pageRanges.listening.end
-                        )
+                      max={pdf.totalPages}
+                      fallback={1}
+                      value={pdf.pageRanges.listening.start}
+                      onCommit={(val) =>
+                        handleRangeApply('listening', val, pdf.pageRanges.listening.end)
                       }
                       className="w-14 px-2 py-1 border border-neutral-200 rounded bg-white text-center font-mono tabular-nums"
                     />
                     <span className="text-neutral-400">–</span>
-                    <input
-                      type="number"
+                    <BufferedNumberInput
                       min={1}
-                      max={exam.pdf.totalPages}
-                      value={exam.pdf.pageRanges.listening.end}
-                      onChange={(e) =>
-                        handleRangeApply(
-                          'listening',
-                          exam.pdf!.pageRanges.listening.start,
-                          Number(e.target.value)
-                        )
+                      max={pdf.totalPages}
+                      fallback={pdf.pageRanges.listening.start}
+                      value={pdf.pageRanges.listening.end}
+                      onCommit={(val) =>
+                        handleRangeApply('listening', pdf.pageRanges.listening.start, val)
                       }
                       className="w-14 px-2 py-1 border border-neutral-200 rounded bg-white text-center font-mono tabular-nums"
                     />
@@ -439,32 +559,24 @@ export const PdfSection: React.FC<PdfSectionProps> = ({
                   </div>
                   <div className="flex items-center gap-1.5 text-xs">
                     <span className="text-neutral-500">Range</span>
-                    <input
-                      type="number"
+                    <BufferedNumberInput
                       min={1}
-                      max={exam.pdf.totalPages}
-                      value={exam.pdf.pageRanges.reading.start}
-                      onChange={(e) =>
-                        handleRangeApply(
-                          'reading',
-                          Number(e.target.value),
-                          exam.pdf!.pageRanges.reading.end
-                        )
+                      max={pdf.totalPages}
+                      fallback={1}
+                      value={pdf.pageRanges.reading.start}
+                      onCommit={(val) =>
+                        handleRangeApply('reading', val, pdf.pageRanges.reading.end)
                       }
                       className="w-14 px-2 py-1 border border-neutral-200 rounded bg-white text-center font-mono tabular-nums"
                     />
                     <span className="text-neutral-400">–</span>
-                    <input
-                      type="number"
+                    <BufferedNumberInput
                       min={1}
-                      max={exam.pdf.totalPages}
-                      value={exam.pdf.pageRanges.reading.end}
-                      onChange={(e) =>
-                        handleRangeApply(
-                          'reading',
-                          exam.pdf!.pageRanges.reading.start,
-                          Number(e.target.value)
-                        )
+                      max={pdf.totalPages}
+                      fallback={pdf.pageRanges.reading.start}
+                      value={pdf.pageRanges.reading.end}
+                      onCommit={(val) =>
+                        handleRangeApply('reading', pdf.pageRanges.reading.start, val)
                       }
                       className="w-14 px-2 py-1 border border-neutral-200 rounded bg-white text-center font-mono tabular-nums"
                     />
@@ -484,34 +596,26 @@ export const PdfSection: React.FC<PdfSectionProps> = ({
                     <span className="w-2.5 h-2.5 rounded-sm bg-emerald-500 shrink-0" />
                     <span className="text-xs font-medium text-neutral-800">Answer key (hidden)</span>
                   </div>
-                  {exam.pdf.pageRanges.answerKey ? (
+                  {pdf.pageRanges.answerKey ? (
                     <div className="flex items-center gap-1.5 text-xs">
-                      <input
-                        type="number"
+                      <BufferedNumberInput
                         min={1}
-                        max={exam.pdf.totalPages}
-                        value={exam.pdf.pageRanges.answerKey.start}
-                        onChange={(e) =>
-                          handleRangeApply(
-                            'answerKey',
-                            Number(e.target.value),
-                            exam.pdf!.pageRanges.answerKey!.end
-                          )
+                        max={pdf.totalPages}
+                        fallback={1}
+                        value={pdf.pageRanges.answerKey.start}
+                        onCommit={(val) =>
+                          handleRangeApply('answerKey', val, pdf.pageRanges.answerKey!.end)
                         }
                         className="w-14 px-2 py-1 border border-neutral-200 rounded bg-white text-center font-mono tabular-nums"
                       />
                       <span className="text-neutral-400">–</span>
-                      <input
-                        type="number"
+                      <BufferedNumberInput
                         min={1}
-                        max={exam.pdf.totalPages}
-                        value={exam.pdf.pageRanges.answerKey.end}
-                        onChange={(e) =>
-                          handleRangeApply(
-                            'answerKey',
-                            exam.pdf!.pageRanges.answerKey!.start,
-                            Number(e.target.value)
-                          )
+                        max={pdf.totalPages}
+                        fallback={pdf.pageRanges.answerKey.start}
+                        value={pdf.pageRanges.answerKey.end}
+                        onCommit={(val) =>
+                          handleRangeApply('answerKey', pdf.pageRanges.answerKey!.start, val)
                         }
                         className="w-14 px-2 py-1 border border-neutral-200 rounded bg-white text-center font-mono tabular-nums"
                       />
@@ -520,7 +624,7 @@ export const PdfSection: React.FC<PdfSectionProps> = ({
                     <button
                       type="button"
                       onClick={() =>
-                        handleRangeApply('answerKey', exam.pdf!.totalPages, exam.pdf!.totalPages)
+                        handleRangeApply('answerKey', pdf.totalPages, pdf.totalPages)
                       }
                       className="text-xs font-medium text-amber-700 hover:text-amber-800"
                     >
@@ -572,7 +676,7 @@ export const PdfSection: React.FC<PdfSectionProps> = ({
               </div>
 
               <div className="grid grid-cols-6 gap-1.5 pt-1">
-                {Array.from({ length: exam.pdf.totalPages }, (_, i) => i + 1).map((p) => {
+                {Array.from({ length: pdf.totalPages }, (_, i) => i + 1).map((p) => {
                   const role = pageBadges[p] ?? 'excluded';
                   const isCurrent = p === previewPage;
                   let cls = 'bg-neutral-100 border-neutral-200 text-neutral-400 line-through';
@@ -608,14 +712,16 @@ export const PdfSection: React.FC<PdfSectionProps> = ({
 
             <div className="flex items-center gap-2 text-xs text-neutral-500 px-1">
               <FileText className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">{exam.pdf.originalName}</span>
+              <span className="truncate">{pdf.originalName}</span>
             </div>
           </div>
 
           {/* Admin PDF Preview (Supports both Scroll and Single-Page) */}
           <div className="lg:col-span-7">
             <PdfViewer
-              url={exam.pdf.url}
+              url={pdf.url}
+              examId={examId}
+              fileId={pdf.fileId}
               currentPage={previewPage}
               onPageChange={setPreviewPage}
               showPageStrip
@@ -628,4 +734,4 @@ export const PdfSection: React.FC<PdfSectionProps> = ({
       )}
     </section>
   );
-};
+});

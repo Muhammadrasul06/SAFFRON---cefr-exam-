@@ -1,0 +1,436 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isVerifiedUser() && request.auth.uid == uid;
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isBoundedStringList(arr, maxItems) {
+      return arr is list && arr.size() <= maxItems && (arr.size() == 0 || arr[0] is string);
+    }
+
+    function isExamOwnerDoc(examId) {
+      return exists(/databases/$(database)/documents/examinations/$(examId))
+        && get(/databases/$(database)/documents/examinations/$(examId)).data.ownerUid == request.auth.uid;
+    }
+
+    function isExamPublishedOpen(examId) {
+      return exists(/databases/$(database)/documents/examinations/$(examId))
+        && get(/databases/$(database)/documents/examinations/$(examId)).data.status == 'published'
+        && get(/databases/$(database)/documents/examinations/$(examId)).data.session.isOpen == true;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'seededReferenceExam', 'createdAt', 'updatedAt', 'firestoreCreatedAt', 'firestoreUpdatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'seededReferenceExam', 'createdAt', 'updatedAt', 'firestoreCreatedAt', 'firestoreUpdatedAt'])
+        && data.uid is string && data.uid == userId && data.uid == request.auth.uid && data.uid.size() <= 128
+        && data.email is string && data.email.size() <= 254
+        && isOptionalString(data, 'displayName', 120)
+        && data.seededReferenceExam is bool
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && data.firestoreCreatedAt is timestamp
+        && data.firestoreUpdatedAt is timestamp;
+    }
+
+    function isValidExamination(data, examId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'name', 'status', 'revision',
+          'createdAt', 'updatedAt', 'pdfPreviewVerified',
+          'audio', 'structure', 'answerKeySummary', 'session',
+          'firestoreCreatedAt', 'firestoreUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'name', 'status', 'revision',
+          'createdAt', 'updatedAt', 'publishedAt', 'pdf', 'pdfPreviewVerified',
+          'audio', 'structure', 'answerKeySummary', 'session',
+          'firestoreCreatedAt', 'firestoreUpdatedAt'
+        ])
+        && data.id is string && data.id == examId && isValidId(data.id)
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && data.ownerUid.size() <= 128
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 300
+        && data.status is string && data.status in ['draft', 'published', 'closed']
+        && data.revision is int && data.revision >= 1
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && isOptionalString(data, 'publishedAt', 64)
+        && (!('pdf' in data) || data.pdf == null || data.pdf is map)
+        && data.pdfPreviewVerified is bool
+        && data.audio is map
+        && data.structure is map
+        && data.answerKeySummary is map
+        && data.session is map
+        && data.session.keys().hasAll(['isOpen', 'accessCode', 'durationMinutes', 'accessMode', 'allowedStudentIds'])
+        && data.session.isOpen is bool
+        && data.session.accessCode is string && data.session.accessCode.size() >= 3 && data.session.accessCode.size() <= 32
+        && data.session.durationMinutes is int && data.session.durationMinutes >= 1 && data.session.durationMinutes <= 600
+        && data.session.accessMode is string && data.session.accessMode in ['open', 'restricted']
+        && isBoundedStringList(data.session.allowedStudentIds, 2000)
+        && data.firestoreCreatedAt is timestamp
+        && data.firestoreUpdatedAt is timestamp;
+    }
+
+    function isValidPrivateAnswerKey(data) {
+      return data.keys().hasAll(['ownerUid', 'listening', 'reading', 'verified', 'updatedAt', 'firestoreUpdatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'listening', 'reading', 'verified', 'verifiedAt', 'source', 'duplicateFlags', 'unmappedItems', 'updatedAt', 'firestoreUpdatedAt'])
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && data.ownerUid.size() <= 128
+        && data.listening is map
+        && data.reading is map
+        && data.verified is bool
+        && isOptionalString(data, 'verifiedAt', 64)
+        && isOptionalString(data, 'source', 32)
+        && (!('duplicateFlags' in data) || data.duplicateFlags == null || (data.duplicateFlags is list && data.duplicateFlags.size() <= 200))
+        && (!('unmappedItems' in data) || data.unmappedItems == null || (data.unmappedItems is list && data.unmappedItems.size() <= 200))
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && data.firestoreUpdatedAt is timestamp;
+    }
+
+    function isValidFileMeta(data, examId, fileId) {
+      return data.keys().hasAll(['fileId', 'examId', 'ownerUid', 'filename', 'originalName', 'mimeType', 'size', 'totalChunks', 'kind', 'createdAt', 'firestoreCreatedAt'])
+        && data.keys().hasOnly(['fileId', 'examId', 'ownerUid', 'filename', 'originalName', 'mimeType', 'size', 'totalChunks', 'kind', 'createdAt', 'firestoreCreatedAt'])
+        && data.fileId is string && data.fileId == fileId && isValidId(data.fileId)
+        && data.examId is string && data.examId == examId && isValidId(data.examId)
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && data.ownerUid.size() <= 128
+        && data.filename is string && data.filename.size() >= 1 && data.filename.size() <= 255
+        && data.originalName is string && data.originalName.size() >= 1 && data.originalName.size() <= 255
+        && data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 128
+        && data.size is int && data.size >= 0 && data.size <= 250000000
+        && data.totalChunks is int && data.totalChunks >= 1 && data.totalChunks <= 600
+        && data.kind is string && data.kind in ['pdf', 'audio']
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.firestoreCreatedAt is timestamp;
+    }
+
+    function isValidFileChunk(data, chunkId) {
+      return data.keys().hasAll(['chunkIndex', 'ownerUid', 'data'])
+        && data.keys().hasOnly(['chunkIndex', 'ownerUid', 'data'])
+        && data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex < 600
+        && isValidId(chunkId)
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && data.ownerUid.size() <= 128
+        && data.data is string && data.data.size() >= 1 && data.data.size() <= 850000;
+    }
+
+    function isValidPublishedSession(data, accessCode) {
+      return data.keys().hasAll(['accessCode', 'examId', 'ownerUid', 'name', 'status', 'isOpen', 'durationMinutes', 'accessMode', 'allowedStudentCodes', 'audio', 'structure', 'timerDisabled', 'updatedAt', 'firestoreUpdatedAt'])
+        && data.keys().hasOnly(['accessCode', 'examId', 'ownerUid', 'name', 'status', 'isOpen', 'durationMinutes', 'availableFrom', 'availableUntil', 'accessMode', 'allowedStudentCodes', 'pdf', 'audio', 'structure', 'timerDisabled', 'timerUpdatedAt', 'updatedAt', 'firestoreUpdatedAt'])
+        && data.accessCode is string && data.accessCode == accessCode && isValidId(data.accessCode)
+        && data.examId is string && isValidId(data.examId)
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && data.ownerUid.size() <= 128
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 300
+        && data.status is string && data.status in ['draft', 'published', 'closed']
+        && data.isOpen is bool
+        && data.durationMinutes is int && data.durationMinutes >= 1 && data.durationMinutes <= 600
+        && isOptionalString(data, 'availableFrom', 64)
+        && isOptionalString(data, 'availableUntil', 64)
+        && data.accessMode is string && data.accessMode in ['open', 'restricted']
+        && isBoundedStringList(data.allowedStudentCodes, 2000)
+        && (!('pdf' in data) || data.pdf == null || data.pdf is map)
+        && data.audio is map
+        && data.structure is map
+        && data.timerDisabled is bool
+        && isOptionalString(data, 'timerUpdatedAt', 64)
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && data.firestoreUpdatedAt is timestamp;
+    }
+
+    function isValidStudent(data, studentId) {
+      return data.keys().hasAll(['id', 'ownerUid', 'fullName', 'email', 'studentCode', 'group', 'createdAt', 'firestoreCreatedAt'])
+        && data.keys().hasOnly(['id', 'ownerUid', 'fullName', 'email', 'studentCode', 'group', 'createdAt', 'firestoreCreatedAt'])
+        && data.id is string && data.id == studentId && isValidId(data.id)
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && data.ownerUid.size() <= 128
+        && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 160
+        && data.email is string && data.email.size() <= 254
+        && data.studentCode is string && data.studentCode.size() >= 1 && data.studentCode.size() <= 64
+        && data.group is string && data.group.size() >= 1 && data.group.size() <= 120
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.firestoreCreatedAt is timestamp;
+    }
+
+    function isValidSubmission(data, submissionId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'examId', 'examName', 'studentName', 'studentCode',
+          'startedAt', 'submittedAt', 'durationUsedSeconds',
+          'listeningAnswers', 'readingAnswers',
+          'listeningScore', 'listeningMax', 'readingScore', 'readingMax',
+          'totalScore', 'totalMax', 'percentage', 'cefrBand', 'itemResults',
+          'firestoreCreatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'examId', 'examName', 'studentName', 'studentCode',
+          'startedAt', 'submittedAt', 'durationUsedSeconds',
+          'listeningAnswers', 'readingAnswers',
+          'listeningScore', 'listeningMax', 'readingScore', 'readingMax',
+          'totalScore', 'totalMax', 'percentage', 'cefrBand', 'itemResults',
+          'firestoreCreatedAt'
+        ])
+        && data.id is string && data.id == submissionId && isValidId(data.id)
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && data.ownerUid.size() <= 128
+        && data.examId is string && isValidId(data.examId)
+        && data.examName is string && data.examName.size() >= 1 && data.examName.size() <= 300
+        && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 160
+        && data.studentCode is string && data.studentCode.size() >= 1 && data.studentCode.size() <= 64
+        && data.startedAt is string && data.startedAt.size() <= 64
+        && data.submittedAt is string && data.submittedAt.size() <= 64
+        && data.durationUsedSeconds is int && data.durationUsedSeconds >= 0 && data.durationUsedSeconds <= 86400
+        && data.listeningAnswers is map
+        && data.readingAnswers is map
+        && data.listeningScore is int && data.listeningScore >= 0
+        && data.listeningMax is int && data.listeningMax >= 0
+        && data.readingScore is int && data.readingScore >= 0
+        && data.readingMax is int && data.readingMax >= 0
+        && data.totalScore is int && data.totalScore >= 0
+        && data.totalMax is int && data.totalMax >= 0
+        && data.percentage is int && data.percentage >= 0 && data.percentage <= 100
+        && data.cefrBand is string && data.cefrBand.size() <= 16
+        && data.itemResults is list && data.itemResults.size() <= 300
+        && data.firestoreCreatedAt is timestamp;
+    }
+
+    function isValidTimerAuditLog(data, logId) {
+      return data.keys().hasAll(['id', 'ownerUid', 'examId', 'examName', 'action', 'adminName', 'timestamp', 'firestoreCreatedAt'])
+        && data.keys().hasOnly(['id', 'ownerUid', 'examId', 'examName', 'action', 'adminName', 'timestamp', 'note', 'firestoreCreatedAt'])
+        && data.id is string && data.id == logId && isValidId(data.id)
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && data.ownerUid.size() <= 128
+        && data.examId is string && data.examId.size() >= 1 && data.examId.size() <= 128
+        && data.examName is string && data.examName.size() >= 1 && data.examName.size() <= 300
+        && data.action is string && data.action in ['disabled', 'enabled', 'password_updated']
+        && data.adminName is string && data.adminName.size() >= 1 && data.adminName.size() <= 120
+        && data.timestamp is string && data.timestamp.size() <= 64
+        && isOptionalString(data, 'note', 300)
+        && data.firestoreCreatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // Startup connection check path (blocked from client reads/writes; server roundtrip still succeeds)
+    match /test/{docId} {
+      allow read, write: if false;
+    }
+
+    // Administrator profile (PII isolated strictly to self)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().firestoreCreatedAt == request.time
+        && incoming().firestoreUpdatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().firestoreCreatedAt == existing().firestoreCreatedAt
+        && incoming().firestoreUpdatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'seededReferenceExam', 'updatedAt', 'firestoreUpdatedAt']);
+      allow delete: if false;
+    }
+
+    // Primary examinations collection (strict multi-admin isolation via ownerUid)
+    match /examinations/{examId} {
+      allow get: if isValidId(examId) && isVerifiedUser() && (resource == null || existing().ownerUid == request.auth.uid);
+      allow list: if isVerifiedUser() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(examId)
+        && isValidExamination(incoming(), examId)
+        && incoming().firestoreCreatedAt == request.time
+        && incoming().firestoreUpdatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(examId)
+        && isValidExamination(incoming(), examId)
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().firestoreCreatedAt == existing().firestoreCreatedAt
+        && incoming().firestoreUpdatedAt == request.time
+        && incoming().revision >= existing().revision
+        && (
+          // Action 1: Edit examination configuration/assets
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'pdf', 'pdfPreviewVerified', 'audio', 'structure',
+            'answerKeySummary', 'session', 'revision', 'updatedAt', 'firestoreUpdatedAt'
+          ])
+          ||
+          // Action 2: Publish / Status transition
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'publishedAt', 'session', 'revision', 'updatedAt', 'firestoreUpdatedAt'
+          ])
+          ||
+          // Action 3: Full synchronized draft save
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'status', 'publishedAt', 'pdf', 'pdfPreviewVerified', 'audio',
+            'structure', 'answerKeySummary', 'session', 'revision', 'updatedAt', 'firestoreUpdatedAt'
+          ])
+        );
+      allow delete: if isValidId(examId) && isVerifiedUser() && existing().ownerUid == request.auth.uid;
+
+      // Confidential Answer Key subcollection (owner-only, Master Gate via parent exam)
+      match /private/{docId} {
+        allow get: if isValidId(examId) && isValidId(docId) && docId == 'answerKey'
+          && isVerifiedUser() && isExamOwnerDoc(examId) && (resource == null || existing().ownerUid == request.auth.uid);
+        allow list: if false;
+        allow create: if isVerifiedUser() && isValidId(examId) && isValidId(docId) && docId == 'answerKey'
+          && isValidPrivateAnswerKey(incoming())
+          && incoming().firestoreUpdatedAt == request.time
+          && isExamOwnerDoc(examId);
+        allow update: if isVerifiedUser() && isValidId(examId) && isValidId(docId) && docId == 'answerKey'
+          && isValidPrivateAnswerKey(incoming())
+          && existing().ownerUid == request.auth.uid
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().firestoreUpdatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'listening', 'reading', 'verified', 'verifiedAt', 'source',
+            'duplicateFlags', 'unmappedItems', 'updatedAt', 'firestoreUpdatedAt'
+          ])
+          && isExamOwnerDoc(examId);
+        allow delete: if isValidId(examId) && isValidId(docId) && docId == 'answerKey'
+          && isVerifiedUser() && existing().ownerUid == request.auth.uid && isExamOwnerDoc(examId);
+      }
+
+      // Permanent PDF & Audio File Metadata + Chunks
+      match /fileMeta/{fileId} {
+        allow get: if isValidId(examId) && isValidId(fileId) && (
+          (isVerifiedUser() && isExamOwnerDoc(examId) && (resource == null || existing().ownerUid == request.auth.uid))
+          ||
+          (resource != null && isExamPublishedOpen(examId))
+        );
+        allow list: if isVerifiedUser() && resource.data.ownerUid == request.auth.uid;
+        allow create: if isVerifiedUser()
+          && isValidId(examId)
+          && isValidId(fileId)
+          && isValidFileMeta(incoming(), examId, fileId)
+          && incoming().firestoreCreatedAt == request.time
+          && isExamOwnerDoc(examId);
+        allow update: if false;
+        allow delete: if isValidId(examId) && isValidId(fileId)
+          && isVerifiedUser() && existing().ownerUid == request.auth.uid && isExamOwnerDoc(examId);
+
+        match /chunks/{chunkId} {
+          allow get: if isValidId(examId) && isValidId(fileId) && isValidId(chunkId) && (
+            (isVerifiedUser() && isExamOwnerDoc(examId) && (resource == null || existing().ownerUid == request.auth.uid))
+            ||
+            (resource != null && isExamPublishedOpen(examId))
+          );
+          allow list: if false;
+          allow create: if isVerifiedUser()
+            && isValidId(examId)
+            && isValidId(fileId)
+            && isValidId(chunkId)
+            && isValidFileChunk(incoming(), chunkId)
+            && isExamOwnerDoc(examId);
+          allow update: if false;
+          allow delete: if isValidId(examId) && isValidId(fileId) && isValidId(chunkId)
+            && isVerifiedUser() && existing().ownerUid == request.auth.uid && isExamOwnerDoc(examId);
+        }
+      }
+    }
+
+    // Sanitized published session lookup (keyed by exact accessCode, NO PII, NO answerKey)
+    match /publishedSessions/{accessCode} {
+      allow get: if isValidId(accessCode) && (
+        (isVerifiedUser() && (resource == null || existing().ownerUid == request.auth.uid))
+        ||
+        (resource != null && existing().status == 'published' && existing().isOpen == true)
+      );
+      allow list: if isVerifiedUser() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(accessCode)
+        && isValidPublishedSession(incoming(), accessCode)
+        && incoming().firestoreUpdatedAt == request.time
+        && isExamOwnerDoc(incoming().examId);
+      allow update: if isVerifiedUser()
+        && isValidId(accessCode)
+        && isValidPublishedSession(incoming(), accessCode)
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().accessCode == existing().accessCode
+        && incoming().firestoreUpdatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'examId', 'name', 'status', 'isOpen', 'durationMinutes',
+          'availableFrom', 'availableUntil', 'accessMode', 'allowedStudentCodes',
+          'pdf', 'audio', 'structure', 'timerDisabled', 'timerUpdatedAt',
+          'updatedAt', 'firestoreUpdatedAt'
+        ])
+        && isExamOwnerDoc(incoming().examId);
+      allow delete: if isValidId(accessCode) && isVerifiedUser() && existing().ownerUid == request.auth.uid;
+    }
+
+    // Student roster (strictly isolated per ownerUid; contains PII)
+    match /students/{studentId} {
+      allow get: if isValidId(studentId) && isVerifiedUser() && (resource == null || existing().ownerUid == request.auth.uid);
+      allow list: if isVerifiedUser() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(studentId)
+        && isValidStudent(incoming(), studentId)
+        && incoming().firestoreCreatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(studentId)
+        && isValidStudent(incoming(), studentId)
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().firestoreCreatedAt == existing().firestoreCreatedAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'email', 'studentCode', 'group']);
+      allow delete: if isValidId(studentId) && isVerifiedUser() && existing().ownerUid == request.auth.uid;
+    }
+
+    // Graded submissions (strictly isolated per ownerUid)
+    match /submissions/{submissionId} {
+      allow get: if isValidId(submissionId) && isVerifiedUser() && (resource == null || existing().ownerUid == request.auth.uid);
+      allow list: if isVerifiedUser() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(submissionId)
+        && isValidSubmission(incoming(), submissionId)
+        && incoming().firestoreCreatedAt == request.time
+        && isExamOwnerDoc(incoming().examId);
+      allow update: if false;
+      allow delete: if isValidId(submissionId) && isVerifiedUser() && existing().ownerUid == request.auth.uid;
+    }
+
+    // Timer override audit trail (strictly isolated per ownerUid)
+    match /timerAuditLogs/{logId} {
+      allow get: if isValidId(logId) && isVerifiedUser() && (resource == null || existing().ownerUid == request.auth.uid);
+      allow list: if isVerifiedUser() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(logId)
+        && isValidTimerAuditLog(incoming(), logId)
+        && incoming().firestoreCreatedAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Lock,
   Unlock,
@@ -29,6 +29,7 @@ import {
   updateTimerOverridePassword,
   verifyAdminTimerOverride,
 } from '../utils/api';
+import { BufferedNumberInput } from './BufferedInputs';
 
 interface SessionsViewProps {
   exams: Examination[];
@@ -377,148 +378,18 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
         </div>
       ) : (
         <div className="space-y-4">
-          {publishedExams.map((exam) => {
-            const timerDisabled = Boolean(exam.session.timerDisabled);
-            return (
-              <div
-                key={exam.id}
-                className="bg-white border border-neutral-200 rounded-xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
-              >
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-2.5 text-xs text-neutral-500">
-                    <span
-                      className={`font-semibold ${
-                        exam.session.isOpen && exam.status === 'published'
-                          ? 'text-emerald-700'
-                          : 'text-neutral-600'
-                      }`}
-                    >
-                      {exam.session.isOpen && exam.status === 'published'
-                        ? 'Session Open'
-                        : 'Session Closed'}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span className="tabular-nums">{exam.session.durationMinutes} min</span>
-                    <span aria-hidden="true">·</span>
-                    <span>
-                      {exam.session.accessMode === 'open'
-                        ? 'Open to any candidate'
-                        : `Restricted (${exam.session.allowedStudentIds.length} students)`}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span
-                      className={`font-medium ${
-                        timerDisabled ? 'text-amber-700' : 'text-neutral-600'
-                      }`}
-                    >
-                      {timerDisabled ? 'Timer Disabled (Admin Override)' : 'Timer Enabled'}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => onOpenExamBuilder(exam.id)}
-                    className="text-base font-semibold text-neutral-900 hover:text-amber-700 text-left"
-                  >
-                    {exam.name}
-                  </button>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <div className="flex items-center gap-2 px-3 py-1.5 bg-neutral-50 border border-neutral-200 rounded-lg text-xs">
-                    <span className="text-neutral-500">Code:</span>
-                    <span className="font-mono font-semibold text-neutral-900">
-                      {exam.session.accessCode}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => copyCode(exam.id, exam.session.accessCode)}
-                      aria-label="Copy access code"
-                      className="text-neutral-500 hover:text-neutral-900"
-                    >
-                      {copiedId === exam.id ? (
-                        <Check className="w-3.5 h-3.5 text-emerald-600" />
-                      ) : (
-                        <Copy className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-                  </div>
-
-                  <label className="flex items-center gap-1.5 text-xs text-neutral-600">
-                    <span>Duration</span>
-                    <input
-                      type="number"
-                      min={10}
-                      max={300}
-                      value={exam.session.durationMinutes}
-                      onChange={(e) =>
-                        onUpdateExam(exam.id, {
-                          session: {
-                            ...exam.session,
-                            durationMinutes: Math.max(10, Number(e.target.value) || 110),
-                          },
-                        })
-                      }
-                      className="w-16 px-2 py-1.5 border border-neutral-200 rounded-md font-mono tabular-nums bg-white"
-                    />
-                    <span>min</span>
-                  </label>
-
-                  {exam.status !== 'closed' && (
-                    <button
-                      type="button"
-                      disabled={authBusy}
-                      onClick={() =>
-                        handleRequestTimerToggle(
-                          exam.id,
-                          timerDisabled ? 'enable' : 'disable'
-                        )
-                      }
-                      className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
-                        timerDisabled
-                          ? 'bg-amber-50 border-amber-300 text-amber-900 hover:bg-amber-100'
-                          : 'bg-white border-neutral-200 text-neutral-700 hover:bg-neutral-50'
-                      }`}
-                    >
-                      {timerDisabled ? (
-                        <>
-                          <PlayCircle className="w-3.5 h-3.5 text-emerald-700" /> Re-enable Timer
-                        </>
-                      ) : (
-                        <>
-                          <PauseCircle className="w-3.5 h-3.5 text-amber-600" /> Disable Timer
-                        </>
-                      )}
-                    </button>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onUpdateExam(exam.id, {
-                        status: 'published',
-                        session: { ...exam.session, isOpen: !exam.session.isOpen },
-                      })
-                    }
-                    className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
-                      exam.session.isOpen && exam.status === 'published'
-                        ? 'bg-neutral-900 text-white hover:bg-neutral-800'
-                        : 'bg-emerald-600 text-white hover:bg-emerald-700'
-                    }`}
-                  >
-                    {exam.session.isOpen && exam.status === 'published' ? (
-                      <>
-                        <Lock className="w-3.5 h-3.5" /> Close Session
-                      </>
-                    ) : (
-                      <>
-                        <Unlock className="w-3.5 h-3.5" /> Open Session
-                      </>
-                    )}
-                  </button>
-                </div>
-              </div>
-            );
-          })}
+          {publishedExams.map((exam) => (
+            <SessionCard
+              key={exam.id}
+              exam={exam}
+              copied={copiedId === exam.id}
+              authBusy={authBusy}
+              onCopyCode={copyCode}
+              onOpenExamBuilder={onOpenExamBuilder}
+              onUpdateExam={onUpdateExam}
+              onRequestTimerToggle={handleRequestTimerToggle}
+            />
+          ))}
         </div>
       )}
 
@@ -632,98 +503,271 @@ export const SubmissionsView: React.FC<SubmissionsViewProps> = ({
               <div className="col-span-2 text-right">Total / CEFR</div>
             </div>
 
-            {filtered.map((sub) => {
-              const isExpanded = expandedId === sub.id;
-              return (
-                <div key={sub.id}>
-                  <button
-                    type="button"
-                    onClick={() => setExpandedId(isExpanded ? null : sub.id)}
-                    className="w-full grid grid-cols-12 gap-3 px-4 py-3.5 text-xs text-left items-center hover:bg-neutral-50/70 transition-colors"
-                  >
-                    <div className="col-span-3 min-w-0">
-                      <div className="font-semibold text-neutral-900 truncate">
-                        {sub.studentName}
-                      </div>
-                      <div className="text-[11px] font-mono text-neutral-500">
-                        {sub.studentCode} · {formatDuration(sub.durationUsedSeconds)}
-                      </div>
-                    </div>
-                    <div className="col-span-3 truncate text-neutral-700">{sub.examName}</div>
-                    <div className="col-span-2 text-right font-mono tabular-nums text-neutral-800">
-                      {sub.listeningScore}/{sub.listeningMax}
-                    </div>
-                    <div className="col-span-2 text-right font-mono tabular-nums text-neutral-800">
-                      {sub.readingScore}/{sub.readingMax}
-                    </div>
-                    <div className="col-span-2 text-right flex items-center justify-end gap-2">
-                      <span className="font-mono tabular-nums font-semibold text-neutral-900">
-                        {sub.totalScore}/{sub.totalMax} ({sub.percentage}%)
-                      </span>
-                      <span className="font-semibold text-amber-700">{sub.cefrBand}</span>
-                      {isExpanded ? (
-                        <ChevronUp className="w-3.5 h-3.5 text-neutral-400" />
-                      ) : (
-                        <ChevronDown className="w-3.5 h-3.5 text-neutral-400" />
-                      )}
-                    </div>
-                  </button>
-
-                  {isExpanded && (
-                    <div className="px-4 pb-4 bg-neutral-50/50">
-                      <div className="border border-neutral-200 bg-white rounded-lg overflow-hidden max-h-72 overflow-y-auto">
-                        <table className="w-full text-xs text-left">
-                          <thead className="bg-neutral-50 border-b border-neutral-200 text-neutral-600 sticky top-0">
-                            <tr>
-                              <th className="py-2 px-3 font-medium">Section</th>
-                              <th className="py-2 px-3 font-medium">Q#</th>
-                              <th className="py-2 px-3 font-medium">Student Answer</th>
-                              <th className="py-2 px-3 font-medium">Accepted Answer</th>
-                              <th className="py-2 px-3 font-medium text-right">Status</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-neutral-100">
-                            {sub.itemResults.map((item) => (
-                              <tr key={`${item.section}_${item.questionNumber}`}>
-                                <td className="py-1.5 px-3 capitalize text-neutral-700">
-                                  {item.section}
-                                </td>
-                                <td className="py-1.5 px-3 font-mono tabular-nums">
-                                  {item.questionNumber}
-                                </td>
-                                <td className="py-1.5 px-3 font-mono text-neutral-900">
-                                  {item.studentAnswer || '—'}
-                                </td>
-                                <td className="py-1.5 px-3 font-mono text-neutral-600">
-                                  {item.correctAnswers.join(' / ')}
-                                </td>
-                                <td className="py-1.5 px-3 text-right">
-                                  {item.isCorrect ? (
-                                    <span className="inline-flex items-center gap-1 text-emerald-700">
-                                      <CheckCircle2 className="w-3 h-3" /> Correct
-                                    </span>
-                                  ) : (
-                                    <span className="inline-flex items-center gap-1 text-red-600">
-                                      <XCircle className="w-3 h-3" /> Incorrect
-                                    </span>
-                                  )}
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+            {filtered.map((sub) => (
+              <SubmissionRow
+                key={sub.id}
+                sub={sub}
+                isExpanded={expandedId === sub.id}
+                onToggle={() => setExpandedId(expandedId === sub.id ? null : sub.id)}
+              />
+            ))}
           </div>
         )}
       </div>
     </div>
   );
 };
+
+interface SessionCardProps {
+  exam: Examination;
+  copied: boolean;
+  authBusy: boolean;
+  onCopyCode: (id: string, code: string) => void;
+  onOpenExamBuilder: (id: string) => void;
+  onUpdateExam: (id: string, patch: Partial<Examination>) => Promise<void>;
+  onRequestTimerToggle: (examId: string, action: 'disable' | 'enable') => void;
+}
+
+const SessionCard: React.FC<SessionCardProps> = React.memo(
+  ({
+    exam,
+    copied,
+    authBusy,
+    onCopyCode,
+    onOpenExamBuilder,
+    onUpdateExam,
+    onRequestTimerToggle,
+  }) => {
+    const timerDisabled = Boolean(exam.session.timerDisabled);
+
+    const handleCommitDuration = useCallback(
+      (minutes: number) => {
+        void onUpdateExam(exam.id, {
+          session: {
+            ...exam.session,
+            durationMinutes: minutes,
+          },
+        });
+      },
+      [exam.id, exam.session, onUpdateExam]
+    );
+
+    return (
+      <div className="bg-white border border-neutral-200 rounded-xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2.5 text-xs text-neutral-500">
+            <span
+              className={`font-semibold ${
+                exam.session.isOpen && exam.status === 'published'
+                  ? 'text-emerald-700'
+                  : 'text-neutral-600'
+              }`}
+            >
+              {exam.session.isOpen && exam.status === 'published'
+                ? 'Session Open'
+                : 'Session Closed'}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="tabular-nums">{exam.session.durationMinutes} min</span>
+            <span aria-hidden="true">·</span>
+            <span>
+              {exam.session.accessMode === 'open'
+                ? 'Open to any candidate'
+                : `Restricted (${exam.session.allowedStudentIds.length} students)`}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span
+              className={`font-medium ${
+                timerDisabled ? 'text-amber-700' : 'text-neutral-600'
+              }`}
+            >
+              {timerDisabled ? 'Timer Disabled (Admin Override)' : 'Timer Enabled'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => onOpenExamBuilder(exam.id)}
+            className="text-base font-semibold text-neutral-900 hover:text-amber-700 text-left"
+          >
+            {exam.name}
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex items-center gap-2 px-3 py-1.5 bg-neutral-50 border border-neutral-200 rounded-lg text-xs">
+            <span className="text-neutral-500">Code:</span>
+            <span className="font-mono font-semibold text-neutral-900">
+              {exam.session.accessCode}
+            </span>
+            <button
+              type="button"
+              onClick={() => onCopyCode(exam.id, exam.session.accessCode)}
+              aria-label="Copy access code"
+              className="text-neutral-500 hover:text-neutral-900"
+            >
+              {copied ? (
+                <Check className="w-3.5 h-3.5 text-emerald-600" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+            </button>
+          </div>
+
+          <label className="flex items-center gap-1.5 text-xs text-neutral-600">
+            <span>Duration</span>
+            <BufferedNumberInput
+              min={10}
+              max={300}
+              fallback={110}
+              value={exam.session.durationMinutes}
+              onCommit={handleCommitDuration}
+              className="w-16 px-2 py-1.5 border border-neutral-200 rounded-md font-mono tabular-nums bg-white"
+            />
+            <span>min</span>
+          </label>
+
+          {exam.status !== 'closed' && (
+            <button
+              type="button"
+              disabled={authBusy}
+              onClick={() =>
+                onRequestTimerToggle(exam.id, timerDisabled ? 'enable' : 'disable')
+              }
+              className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                timerDisabled
+                  ? 'bg-amber-50 border-amber-300 text-amber-900 hover:bg-amber-100'
+                  : 'bg-white border-neutral-200 text-neutral-700 hover:bg-neutral-50'
+              }`}
+            >
+              {timerDisabled ? (
+                <>
+                  <PlayCircle className="w-3.5 h-3.5 text-emerald-700" /> Re-enable Timer
+                </>
+              ) : (
+                <>
+                  <PauseCircle className="w-3.5 h-3.5 text-amber-600" /> Disable Timer
+                </>
+              )}
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() =>
+              void onUpdateExam(exam.id, {
+                status: 'published',
+                session: { ...exam.session, isOpen: !exam.session.isOpen },
+              })
+            }
+            className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+              exam.session.isOpen && exam.status === 'published'
+                ? 'bg-neutral-900 text-white hover:bg-neutral-800'
+                : 'bg-emerald-600 text-white hover:bg-emerald-700'
+            }`}
+          >
+            {exam.session.isOpen && exam.status === 'published' ? (
+              <>
+                <Lock className="w-3.5 h-3.5" /> Close Session
+              </>
+            ) : (
+              <>
+                <Unlock className="w-3.5 h-3.5" /> Open Session
+              </>
+            )}
+          </button>
+        </div>
+      </div>
+    );
+  }
+);
+
+interface SubmissionRowProps {
+  sub: Submission;
+  isExpanded: boolean;
+  onToggle: () => void;
+}
+
+const SubmissionRow: React.FC<SubmissionRowProps> = React.memo(
+  ({ sub, isExpanded, onToggle }) => (
+    <div>
+      <button
+        type="button"
+        onClick={onToggle}
+        className="w-full grid grid-cols-12 gap-3 px-4 py-3.5 text-xs text-left items-center hover:bg-neutral-50/70 transition-colors"
+      >
+        <div className="col-span-3 min-w-0">
+          <div className="font-semibold text-neutral-900 truncate">{sub.studentName}</div>
+          <div className="text-[11px] font-mono text-neutral-500">
+            {sub.studentCode} · {formatDuration(sub.durationUsedSeconds)}
+          </div>
+        </div>
+        <div className="col-span-3 truncate text-neutral-700">{sub.examName}</div>
+        <div className="col-span-2 text-right font-mono tabular-nums text-neutral-800">
+          {sub.listeningScore}/{sub.listeningMax}
+        </div>
+        <div className="col-span-2 text-right font-mono tabular-nums text-neutral-800">
+          {sub.readingScore}/{sub.readingMax}
+        </div>
+        <div className="col-span-2 text-right flex items-center justify-end gap-2">
+          <span className="font-mono tabular-nums font-semibold text-neutral-900">
+            {sub.totalScore}/{sub.totalMax} ({sub.percentage}%)
+          </span>
+          <span className="font-semibold text-amber-700">{sub.cefrBand}</span>
+          {isExpanded ? (
+            <ChevronUp className="w-3.5 h-3.5 text-neutral-400" />
+          ) : (
+            <ChevronDown className="w-3.5 h-3.5 text-neutral-400" />
+          )}
+        </div>
+      </button>
+
+      {isExpanded && (
+        <div className="px-4 pb-4 bg-neutral-50/50">
+          <div className="border border-neutral-200 bg-white rounded-lg overflow-hidden max-h-72 overflow-y-auto">
+            <table className="w-full text-xs text-left">
+              <thead className="bg-neutral-50 border-b border-neutral-200 text-neutral-600 sticky top-0">
+                <tr>
+                  <th className="py-2 px-3 font-medium">Section</th>
+                  <th className="py-2 px-3 font-medium">Q#</th>
+                  <th className="py-2 px-3 font-medium">Student Answer</th>
+                  <th className="py-2 px-3 font-medium">Accepted Answer</th>
+                  <th className="py-2 px-3 font-medium text-right">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-neutral-100">
+                {sub.itemResults.map((item) => (
+                  <tr key={`${item.section}_${item.questionNumber}`}>
+                    <td className="py-1.5 px-3 capitalize text-neutral-700">{item.section}</td>
+                    <td className="py-1.5 px-3 font-mono tabular-nums">
+                      {item.questionNumber}
+                    </td>
+                    <td className="py-1.5 px-3 font-mono text-neutral-900">
+                      {item.studentAnswer || '—'}
+                    </td>
+                    <td className="py-1.5 px-3 font-mono text-neutral-600">
+                      {item.correctAnswers.join(' / ')}
+                    </td>
+                    <td className="py-1.5 px-3 text-right">
+                      {item.isCorrect ? (
+                        <span className="inline-flex items-center gap-1 text-emerald-700">
+                          <CheckCircle2 className="w-3 h-3" /> Correct
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-red-600">
+                          <XCircle className="w-3 h-3" /> Incorrect
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+);
 
 interface StudentsViewProps {
   students: Student[];

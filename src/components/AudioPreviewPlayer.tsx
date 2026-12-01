@@ -1,9 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Play, Pause, Volume2, RotateCcw, AlertCircle } from 'lucide-react';
 import { formatDuration } from '../utils/examUtils';
+import { resolveMediaUrl } from '../lib/firestoreStore';
 
 interface AudioPreviewPlayerProps {
   src: string;
+  examId?: string;
+  fileId?: string;
   label?: string;
   segmentStart?: number;
   segmentEnd?: number;
@@ -12,8 +15,10 @@ interface AudioPreviewPlayerProps {
   onMetadataReady?: (durationSeconds: number, playable: boolean) => void;
 }
 
-export const AudioPreviewPlayer: React.FC<AudioPreviewPlayerProps> = ({
+export const AudioPreviewPlayer: React.FC<AudioPreviewPlayerProps> = React.memo(({
   src,
+  examId,
+  fileId,
   label,
   segmentStart,
   segmentEnd,
@@ -22,6 +27,9 @@ export const AudioPreviewPlayer: React.FC<AudioPreviewPlayerProps> = ({
   onMetadataReady,
 }) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const onMetadataReadyRef = useRef(onMetadataReady);
+  onMetadataReadyRef.current = onMetadataReady;
+  const [resolvedSrc, setResolvedSrc] = useState<string>(src);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(segmentStart ?? 0);
   const [duration, setDuration] = useState(0);
@@ -33,10 +41,25 @@ export const AudioPreviewPlayer: React.FC<AudioPreviewPlayerProps> = ({
     segmentEnd > segmentStart;
 
   useEffect(() => {
+    let cancelled = false;
     setIsPlaying(false);
     setError(null);
     setCurrentTime(segmentStart ?? 0);
-  }, [src, segmentStart, segmentEnd]);
+    setResolvedSrc(src);
+
+    resolveMediaUrl(src, { examId, fileId })
+      .then((nextUrl) => {
+        if (!cancelled && nextUrl) {
+          setResolvedSrc(nextUrl);
+          if (nextUrl !== src) setError(null);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [src, examId, fileId, segmentStart, segmentEnd]);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -45,7 +68,7 @@ export const AudioPreviewPlayer: React.FC<AudioPreviewPlayerProps> = ({
     const handleLoaded = () => {
       const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
       setDuration(dur);
-      onMetadataReady?.(Math.round(dur), dur > 0);
+      onMetadataReadyRef.current?.(Math.round(dur), dur > 0);
       if (hasSegment && segmentStart !== undefined) {
         audio.currentTime = segmentStart;
         setCurrentTime(segmentStart);
@@ -67,7 +90,7 @@ export const AudioPreviewPlayer: React.FC<AudioPreviewPlayerProps> = ({
     const handleError = () => {
       setError('Audio file could not be decoded by browser.');
       setIsPlaying(false);
-      onMetadataReady?.(0, false);
+      onMetadataReadyRef.current?.(0, false);
     };
 
     audio.addEventListener('loadedmetadata', handleLoaded);
@@ -81,7 +104,7 @@ export const AudioPreviewPlayer: React.FC<AudioPreviewPlayerProps> = ({
       audio.removeEventListener('ended', handleEnded);
       audio.removeEventListener('error', handleError);
     };
-  }, [src, hasSegment, segmentStart, segmentEnd]);
+  }, [resolvedSrc, hasSegment, segmentStart, segmentEnd]);
 
   const togglePlay = async () => {
     const audio = audioRef.current;
@@ -128,7 +151,7 @@ export const AudioPreviewPlayer: React.FC<AudioPreviewPlayerProps> = ({
         compact ? 'py-1.5' : 'p-3 bg-neutral-50 border border-neutral-200 rounded-lg'
       }`}
     >
-      <audio ref={audioRef} src={src} preload="metadata" />
+      <audio ref={audioRef} src={resolvedSrc} preload="metadata" />
 
       {error ? (
         <div className="flex items-center gap-2 text-xs text-red-600">
@@ -206,4 +229,4 @@ export const AudioPreviewPlayer: React.FC<AudioPreviewPlayerProps> = ({
       )}
     </div>
   );
-};
+});

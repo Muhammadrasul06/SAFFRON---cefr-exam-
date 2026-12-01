@@ -9,6 +9,8 @@ import {
   Clock,
   Lock,
   Download,
+  CloudOff,
+  RefreshCw,
 } from 'lucide-react';
 import type { Examination, ReadinessReport } from '../types/exam';
 
@@ -20,6 +22,9 @@ type ExamWithMeta = Examination & {
 interface ExaminationsViewProps {
   exams: ExamWithMeta[];
   loading: boolean;
+  dirtyExamIds?: Set<string>;
+  syncingPending?: boolean;
+  onSyncPending?: () => void;
   onCreateExam: (name: string) => Promise<void>;
   onSelectExam: (examId: string) => void;
   onPreviewExam: (exam: Examination) => void;
@@ -29,6 +34,9 @@ interface ExaminationsViewProps {
 export const ExaminationsView: React.FC<ExaminationsViewProps> = ({
   exams,
   loading,
+  dirtyExamIds,
+  syncingPending,
+  onSyncPending,
   onCreateExam,
   onSelectExam,
   onPreviewExam,
@@ -74,14 +82,27 @@ export const ExaminationsView: React.FC<ExaminationsViewProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowCreateForm((v) => !v)}
-          className="inline-flex items-center gap-2 px-5 py-2.5 bg-amber-600 text-white text-sm font-semibold rounded-lg hover:bg-amber-700 transition-colors whitespace-nowrap shrink-0"
-        >
-          <Plus className="w-4 h-4" />
-          CREATE NEW EXAMINATION
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          {dirtyExamIds && dirtyExamIds.size > 0 && onSyncPending && (
+            <button
+              type="button"
+              onClick={onSyncPending}
+              disabled={syncingPending}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 bg-amber-50 border border-amber-300 text-amber-900 text-xs font-semibold rounded-lg hover:bg-amber-100 disabled:opacity-50 transition-colors whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingPending ? 'animate-spin' : ''}`} />
+              {syncingPending ? 'Syncing...' : `Sync Pending (${dirtyExamIds.size})`}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setShowCreateForm((v) => !v)}
+            className="inline-flex items-center gap-2 px-5 py-2.5 bg-amber-600 text-white text-sm font-semibold rounded-lg hover:bg-amber-700 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Plus className="w-4 h-4" />
+            CREATE NEW EXAMINATION
+          </button>
+        </div>
       </div>
 
       {/* Quick Inline Creation Bar */}
@@ -188,13 +209,21 @@ export const ExaminationsView: React.FC<ExaminationsViewProps> = ({
                 {filtered.map((exam) => (
                   <tr key={exam.id} className="hover:bg-neutral-50/70">
                     <td className="py-3.5 px-4">
-                      <button
-                        type="button"
-                        onClick={() => onSelectExam(exam.id)}
-                        className="text-sm font-semibold text-neutral-900 hover:text-amber-700 text-left transition-colors"
-                      >
-                        {exam.name}
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onSelectExam(exam.id)}
+                          className="text-sm font-semibold text-neutral-900 hover:text-amber-700 text-left transition-colors"
+                        >
+                          {exam.name}
+                        </button>
+                        {dirtyExamIds?.has(exam.id) && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-[10px] font-medium text-amber-800 whitespace-nowrap">
+                            <CloudOff className="w-2.5 h-2.5" />
+                            Local unsynced changes
+                          </span>
+                        )}
+                      </div>
                       <div className="text-[11px] text-neutral-500 mt-0.5 tabular-nums">
                         {exam.pdf ? `${exam.pdf.totalPages} pages` : 'No PDF'} ·{' '}
                         {exam.audio.mode === 'separate'
@@ -289,7 +318,7 @@ export const ExaminationsView: React.FC<ExaminationsViewProps> = ({
       </div>
 
       {/* Optional Sample Assets Kit for Evaluator Convenience */}
-      {exams.some((e) => e.id === 'exam_cefr_mock_22') && (
+      {exams.some((e) => e.id.startsWith('exam_cefr_mock_22')) && (
         <div className="border border-neutral-200 bg-white rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
           <div className="text-neutral-600">
             <span className="font-semibold text-neutral-900">Need test files for a new examination?</span>{' '}

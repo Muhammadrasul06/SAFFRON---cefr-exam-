@@ -152,6 +152,7 @@ export interface ExamSessionConfig {
 
 export interface TimerOverrideAuditEntry {
   id: string;
+  ownerUid?: string;
   examId: string;
   examName: string;
   action: 'disabled' | 'enabled' | 'password_updated';
@@ -162,6 +163,8 @@ export interface TimerOverrideAuditEntry {
 
 export interface Examination {
   id: string;
+  ownerUid?: string;
+  revision?: number;
   name: string;
   status: ExamStatus;
   createdAt: string;
@@ -194,6 +197,7 @@ export interface ReadinessReport {
 
 export interface Student {
   id: string;
+  ownerUid?: string;
   fullName: string;
   email: string;
   studentCode: string;
@@ -211,6 +215,7 @@ export interface ItemResult {
 
 export interface Submission {
   id: string;
+  ownerUid?: string;
   examId: string;
   examName: string;
   studentName: string;

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -12,9 +12,12 @@ import {
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import type { PageRole } from '../types/exam';
 import { pdfjsLib } from '../utils/api';
+import { resolveMediaUrl } from '../lib/firestoreStore';
 
 interface PdfViewerProps {
   url: string;
+  examId?: string;
+  fileId?: string;
   currentPage: number;
   onPageChange: (page: number) => void;
   onTotalPagesLoaded?: (totalPages: number) => void;
@@ -36,7 +39,7 @@ interface PdfPageCanvasProps {
   registerRef?: (pageNumber: number, el: HTMLDivElement | null) => void;
 }
 
-const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
+const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
   pdfDoc,
   pageNumber,
   containerWidth,
@@ -158,10 +161,12 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       />
     </div>
   );
-};
+});
 
-export const PdfViewer: React.FC<PdfViewerProps> = ({
+export const PdfViewer: React.FC<PdfViewerProps> = React.memo(({
   url,
+  examId,
+  fileId,
   currentPage,
   onPageChange,
   onTotalPagesLoaded,
@@ -208,11 +213,17 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     setLoading(true);
     setError(null);
 
-    const loadingTask = pdfjsLib.getDocument({ url });
-    loadingTask.promise
+    let loadingTask: ReturnType<typeof pdfjsLib.getDocument> | null = null;
+
+    resolveMediaUrl(url, { examId, fileId, mimeType: 'application/pdf' })
+      .then((resolvedUrl) => {
+        if (cancelled) return null;
+        loadingTask = pdfjsLib.getDocument({ url: resolvedUrl });
+        return loadingTask.promise;
+      })
       .then((doc) => {
-        if (cancelled) {
-          loadingTask.destroy().catch(() => {});
+        if (!doc || cancelled) {
+          loadingTask?.destroy().catch(() => {});
           return;
         }
         setPdfDoc(doc);
@@ -228,9 +239,16 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
 
     return () => {
       cancelled = true;
-      loadingTask.destroy().catch(() => {});
+      loadingTask?.destroy().catch(() => {});
     };
-  }, [url]);
+  }, [url, examId, fileId]);
+
+  const onPageChangeRef = useRef(onPageChange);
+  onPageChangeRef.current = onPageChange;
+  const currentPageRef = useRef(currentPage);
+  currentPageRef.current = currentPage;
+
+  const allowedPagesKey = allowedPages ? allowedPages.join(',') : '';
 
   // Strictly enforce allowedPages when specified (Answer Key & Excluded pages can NEVER enter visiblePages)
   const visiblePages = useMemo(() => {
@@ -240,7 +258,10 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       );
     }
     return Array.from({ length: totalPages }, (_, i) => i + 1);
-  }, [allowedPages, totalPages]);
+  }, [allowedPagesKey, totalPages]);
+
+  const visiblePagesRef = useRef(visiblePages);
+  visiblePagesRef.current = visiblePages;
 
   const activeIndex = useMemo(() => {
     if (visiblePages.length === 0) return 0;
@@ -253,13 +274,13 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   // Ensure currentPage always stays inside visiblePages
   useEffect(() => {
     if (visiblePages.length > 0 && !visiblePages.includes(currentPage)) {
-      onPageChange(visiblePages[0]);
+      onPageChangeRef.current(visiblePages[0]);
     }
-  }, [visiblePages, currentPage, onPageChange]);
+  }, [visiblePages, currentPage]);
 
-  const jumpToPage = (targetPage: number) => {
-    if (!visiblePages.includes(targetPage)) return;
-    onPageChange(targetPage);
+  const jumpToPage = useCallback((targetPage: number) => {
+    if (!visiblePagesRef.current.includes(targetPage)) return;
+    onPageChangeRef.current(targetPage);
     if (scrollMode) {
       const el = pageRefs.current.get(targetPage);
       if (el) {
@@ -270,19 +291,19 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         }, 450);
       }
     }
-  };
+  }, [scrollMode]);
 
-  const registerPageRef = (pageNum: number, el: HTMLDivElement | null) => {
+  const registerPageRef = useCallback((pageNum: number, el: HTMLDivElement | null) => {
     if (el) pageRefs.current.set(pageNum, el);
     else pageRefs.current.delete(pageNum);
-  };
+  }, []);
 
-  const handleVisibleFromScroll = (pageNum: number) => {
+  const handleVisibleFromScroll = useCallback((pageNum: number) => {
     if (isProgrammaticScroll.current) return;
-    if (visiblePages.includes(pageNum) && pageNum !== currentPage) {
-      onPageChange(pageNum);
+    if (visiblePagesRef.current.includes(pageNum) && pageNum !== currentPageRef.current) {
+      onPageChangeRef.current(pageNum);
     }
-  };
+  }, []);
 
   return (
     <div className={`flex flex-col bg-neutral-100 border border-neutral-200 rounded-lg overflow-hidden ${className}`}>
@@ -467,4 +488,4 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       </div>
     </div>
   );
-};
+});

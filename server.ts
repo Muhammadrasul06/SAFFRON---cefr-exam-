@@ -5,7 +5,7 @@ import path from 'path';
 import crypto from 'crypto';
 import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type {
   AnswerEntry,
   AudioFileMetadata,
@@ -68,8 +68,30 @@ const DEFAULT_TIMER_OVERRIDE_AUTH: TimerOverrideCredential = {
   updatedBy: 'System Initialization',
 };
 
+const DB_BACKUP_PATH = path.join(DATA_DIR, 'db.json.bak');
+
 function loadDatabase(): DatabaseState {
   if (!fs.existsSync(DB_PATH)) {
+    if (fs.existsSync(DB_BACKUP_PATH)) {
+      try {
+        const bakRaw = fs.readFileSync(DB_BACKUP_PATH, 'utf8');
+        const parsedBak = JSON.parse(bakRaw) as Partial<DatabaseState>;
+        const restoredState: DatabaseState = {
+          exams: parsedBak.exams ?? [],
+          students: parsedBak.students ?? [],
+          submissions: parsedBak.submissions ?? [],
+          timerOverrideAuth:
+            parsedBak.timerOverrideAuth?.salt && parsedBak.timerOverrideAuth?.hash
+              ? parsedBak.timerOverrideAuth
+              : { ...DEFAULT_TIMER_OVERRIDE_AUTH },
+          timerAuditLog: Array.isArray(parsedBak.timerAuditLog) ? parsedBak.timerAuditLog : [],
+        };
+        saveDatabase(restoredState);
+        return restoredState;
+      } catch {
+        // Fall through to fresh seed if backup is also unreadable
+      }
+    }
     const seed = buildSeedData(UPLOADS_DIR);
     const fullSeed: DatabaseState = {
       ...seed,
@@ -92,7 +114,35 @@ function loadDatabase(): DatabaseState {
           : { ...DEFAULT_TIMER_OVERRIDE_AUTH },
       timerAuditLog: Array.isArray(parsed.timerAuditLog) ? parsed.timerAuditLog : [],
     };
-  } catch {
+  } catch (err) {
+    // Preserve corrupt file for diagnostics before attempting backup recovery
+    try {
+      const corruptPath = `${DB_PATH}.corrupt.${Date.now()}`;
+      fs.copyFileSync(DB_PATH, corruptPath);
+      console.error(`Corrupt database backed up to ${corruptPath}:`, err);
+    } catch {
+      // Ignore copy error
+    }
+    if (fs.existsSync(DB_BACKUP_PATH)) {
+      try {
+        const bakRaw = fs.readFileSync(DB_BACKUP_PATH, 'utf8');
+        const parsedBak = JSON.parse(bakRaw) as Partial<DatabaseState>;
+        const recovered: DatabaseState = {
+          exams: parsedBak.exams ?? [],
+          students: parsedBak.students ?? [],
+          submissions: parsedBak.submissions ?? [],
+          timerOverrideAuth:
+            parsedBak.timerOverrideAuth?.salt && parsedBak.timerOverrideAuth?.hash
+              ? parsedBak.timerOverrideAuth
+              : { ...DEFAULT_TIMER_OVERRIDE_AUTH },
+          timerAuditLog: Array.isArray(parsedBak.timerAuditLog) ? parsedBak.timerAuditLog : [],
+        };
+        saveDatabase(recovered);
+        return recovered;
+      } catch {
+        // Fall back to seed only if backup also failed
+      }
+    }
     const seed = buildSeedData(UPLOADS_DIR);
     const fullSeed: DatabaseState = {
       ...seed,
@@ -106,11 +156,38 @@ function loadDatabase(): DatabaseState {
 
 function saveDatabase(state: DatabaseState): void {
   const tmpPath = `${DB_PATH}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), 'utf8');
+  const payload = JSON.stringify(state, null, 2);
+  const fd = fs.openSync(tmpPath, 'w');
+  try {
+    fs.writeFileSync(fd, payload, 'utf8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (fs.existsSync(DB_PATH)) {
+    try {
+      fs.copyFileSync(DB_PATH, DB_BACKUP_PATH);
+    } catch {
+      // Best-effort rolling backup
+    }
+  }
   fs.renameSync(tmpPath, DB_PATH);
 }
 
 let db: DatabaseState = loadDatabase();
+
+function getReqOwnerUid(req: express.Request): string | null {
+  const raw = req.header('x-saffron-owner-uid');
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]/g, '');
+  return cleaned.length > 0 && cleaned.length <= 128 ? cleaned : null;
+}
+
+function assertExamOwnership(exam: Examination, ownerUid: string | null): boolean {
+  if (!ownerUid) return true;
+  if (!exam.ownerUid) return true;
+  return exam.ownerUid === ownerUid;
+}
 
 const RUNTIME_TIMER_TOKEN_SECRET =
   process.env.TIMER_TOKEN_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
@@ -206,8 +283,11 @@ function verifyAdminTimerToken(
 }
 
 function getExamDir(examId: string): string {
-  const safeId = examId.replace(/[^a-zA-Z0-9_-]/g, '');
-  const dir = path.join(UPLOADS_DIR, safeId);
+  const safeId = examId.replace(/[^a-zA-Z0-9_-]/g, '') || 'default_exam';
+  const dir = path.resolve(UPLOADS_DIR, safeId);
+  if (!dir.startsWith(UPLOADS_DIR + path.sep)) {
+    throw new Error('Invalid examination storage path.');
+  }
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -271,6 +351,22 @@ const audioUpload = multer({
 const ocrFileUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 40 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    const allowedExt = ['.pdf', '.png', '.jpg', '.jpeg', '.webp'];
+    const allowedMime = [
+      'application/pdf',
+      'image/png',
+      'image/jpeg',
+      'image/jpg',
+      'image/webp',
+    ];
+    if (!allowedExt.includes(ext) && !allowedMime.includes(file.mimetype)) {
+      cb(new Error('Only PDF, PNG, JPG, and WEBP files are supported for answer keys.'));
+      return;
+    }
+    cb(null, true);
+  },
 });
 
 const chunkUpload = multer({
@@ -278,9 +374,42 @@ const chunkUpload = multer({
   limits: { fileSize: 10 * 1024 * 1024 },
 });
 
+const recentUploadResults = new Map<string, { ts: number; body: unknown }>();
+
+function getUploadIdempotencyKey(req: express.Request, examId: string): string | null {
+  const raw = req.header('x-upload-id') || (typeof req.body?.uploadId === 'string' ? req.body.uploadId : '');
+  const cleaned = String(raw || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!cleaned) return null;
+  return `${examId}:${cleaned}`;
+}
+
+function getCachedUploadResult(key: string | null): unknown | null {
+  if (!key) return null;
+  const entry = recentUploadResults.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.ts > 10 * 60 * 1000) {
+    recentUploadResults.delete(key);
+    return null;
+  }
+  return entry.body;
+}
+
+function setCachedUploadResult(key: string | null, body: unknown): void {
+  if (!key) return;
+  recentUploadResults.set(key, { ts: Date.now(), body });
+  if (recentUploadResults.size > 250) {
+    const cutoff = Date.now() - 10 * 60 * 1000;
+    for (const [k, v] of recentUploadResults.entries()) {
+      if (v.ts < cutoff) recentUploadResults.delete(k);
+    }
+  }
+}
+
 function removeFileQuietly(examId: string, filename?: string | null): void {
   if (!filename) return;
-  const filePath = path.join(getExamDir(examId), path.basename(filename));
+  const examDir = getExamDir(examId);
+  const filePath = path.resolve(examDir, path.basename(filename));
+  if (!filePath.startsWith(examDir + path.sep)) return;
   if (fs.existsSync(filePath)) {
     try {
       fs.unlinkSync(filePath);
@@ -332,11 +461,39 @@ async function startServer() {
   app.get('/api/files/:examId/:filename', (req, res) => {
     const examId = String(req.params.examId).replace(/[^a-zA-Z0-9_-]/g, '');
     const filename = path.basename(String(req.params.filename));
-    const filePath = path.join(UPLOADS_DIR, examId, filename);
+    const filePath = path.resolve(UPLOADS_DIR, examId, filename);
+    if (!filePath.startsWith(UPLOADS_DIR + path.sep)) {
+      res.status(400).json({ error: 'Invalid file path.' });
+      return;
+    }
 
     if (!fs.existsSync(filePath)) {
-      res.status(404).json({ error: 'File not found.' });
-      return;
+      if (examId === 'exam_cefr_mock_22') {
+        try {
+          buildSeedData(UPLOADS_DIR);
+        } catch {
+          // Ignore regeneration error
+        }
+      } else if (examId.startsWith('exam_cefr_mock_22_')) {
+        const seedFallbackPath = path.resolve(UPLOADS_DIR, 'exam_cefr_mock_22', filename);
+        if (fs.existsSync(seedFallbackPath)) {
+          fs.mkdirSync(path.dirname(filePath), { recursive: true });
+          try {
+            fs.copyFileSync(seedFallbackPath, filePath);
+          } catch {
+            // Serve directly below if copy fails
+          }
+        }
+      }
+      const resolvedPath = fs.existsSync(filePath)
+        ? filePath
+        : examId.startsWith('exam_cefr_mock_22_')
+        ? path.resolve(UPLOADS_DIR, 'exam_cefr_mock_22', filename)
+        : filePath;
+      if (!fs.existsSync(resolvedPath)) {
+        res.status(404).json({ error: 'File not found.' });
+        return;
+      }
     }
 
     const ext = path.extname(filename).toLowerCase();
@@ -379,9 +536,14 @@ async function startServer() {
     fs.createReadStream(filePath).pipe(res);
   });
 
-  // List all examinations
-  app.get('/api/exams', (_req, res) => {
-    const examsWithStats = db.exams.map((exam) => ({
+  // List examinations (scoped to ownerUid when provided)
+  app.get('/api/exams', (req, res) => {
+    const ownerUid = getReqOwnerUid(req);
+    const visibleExams = ownerUid
+      ? db.exams.filter((e) => e.ownerUid === ownerUid)
+      : db.exams;
+
+    const examsWithStats = visibleExams.map((exam) => ({
       ...exam,
       readiness: evaluateReadiness(exam),
       submissionCount: db.submissions.filter((s) => s.examId === exam.id).length,
@@ -391,6 +553,7 @@ async function startServer() {
 
   // Create new examination with CEFR MOCK 22 default template
   app.post('/api/exams', (req, res) => {
+    const ownerUid = getReqOwnerUid(req) || (typeof req.body?.ownerUid === 'string' ? req.body.ownerUid.replace(/[^a-zA-Z0-9_-]/g, '') : null);
     const name = typeof req.body?.name === 'string' && req.body.name.trim()
       ? req.body.name.trim()
       : `Untitled Examination ${db.exams.length + 1}`;
@@ -399,6 +562,8 @@ async function startServer() {
 
     const newExam: Examination = {
       id,
+      ...(ownerUid ? { ownerUid } : {}),
+      revision: 1,
       name,
       status: 'draft',
       createdAt: now,
@@ -440,9 +605,14 @@ async function startServer() {
 
   // Get single examination
   app.get('/api/exams/:id', (req, res) => {
+    const ownerUid = getReqOwnerUid(req);
     const exam = db.exams.find((e) => e.id === req.params.id);
     if (!exam) {
       res.status(404).json({ error: 'Examination not found.' });
+      return;
+    }
+    if (exam.id !== 'exam_cefr_mock_22' && !assertExamOwnership(exam, ownerUid)) {
+      res.status(403).json({ error: 'Access denied to another administrator’s examination.' });
       return;
     }
     res.json({ exam, readiness: evaluateReadiness(exam) });
@@ -450,6 +620,7 @@ async function startServer() {
 
   // Update examination fields & publish validation
   app.patch('/api/exams/:id', (req, res) => {
+    const ownerUid = getReqOwnerUid(req);
     const idx = db.exams.findIndex((e) => e.id === req.params.id);
     if (idx === -1) {
       res.status(404).json({ error: 'Examination not found.' });
@@ -457,16 +628,46 @@ async function startServer() {
     }
 
     const current = db.exams[idx];
+    if (!assertExamOwnership(current, ownerUid)) {
+      res.status(403).json({ error: 'Access denied to another administrator’s examination.' });
+      return;
+    }
+
     const body = req.body ?? {};
+    const expectedRevision =
+      typeof body.expectedRevision === 'number' ? body.expectedRevision : null;
+    const currentRevision = current.revision ?? 1;
+    if (expectedRevision !== null && currentRevision > expectedRevision) {
+      res.status(409).json({
+        error: 'Database has a newer revision of this examination.',
+        serverExam: current,
+        readiness: evaluateReadiness(current),
+      });
+      return;
+    }
+
     const next: Examination = {
       ...current,
+      ownerUid: current.ownerUid ?? ownerUid ?? undefined,
+      revision: currentRevision + 1,
       name: typeof body.name === 'string' ? body.name : current.name,
       pdf: body.pdf !== undefined ? body.pdf : current.pdf,
       pdfPreviewVerified:
         typeof body.pdfPreviewVerified === 'boolean'
           ? body.pdfPreviewVerified
           : current.pdfPreviewVerified,
-      audio: body.audio ? { ...current.audio, ...body.audio } : current.audio,
+      audio: body.audio
+        ? (() => {
+            const { mergeParts, ...audioPatch } = body.audio as Record<string, unknown>;
+            return {
+              ...current.audio,
+              ...audioPatch,
+              ...(mergeParts && typeof body.audio.parts === 'object'
+                ? { parts: { ...current.audio.parts, ...body.audio.parts } }
+                : {}),
+            };
+          })()
+        : current.audio,
       structure: body.structure ? { ...current.structure, ...body.structure } : current.structure,
       answerKey: body.answerKey ? { ...current.answerKey, ...body.answerKey } : current.answerKey,
       session: body.session
@@ -509,11 +710,206 @@ async function startServer() {
     res.json({ exam: next, readiness: evaluateReadiness(next) });
   });
 
+  // Synchronize locally cached or cloud-persisted exam back into Express memory/disk
+  app.put('/api/exams/:id/sync', (req, res) => {
+    const ownerUid = getReqOwnerUid(req);
+    const examId = String(req.params.id || '').trim();
+    const incoming = req.body?.exam as Partial<Examination> | undefined;
+    const baseUpdatedAt =
+      typeof req.body?.baseUpdatedAt === 'string' ? req.body.baseUpdatedAt : null;
+    const expectedRevision =
+      typeof req.body?.expectedRevision === 'number' ? req.body.expectedRevision : null;
+    const force = Boolean(req.body?.force);
+
+    if (!examId || !incoming || typeof incoming !== 'object') {
+      res.status(400).json({ error: 'Invalid synchronization payload.' });
+      return;
+    }
+
+    const idx = db.exams.findIndex((e) => e.id === examId);
+    const now = new Date().toISOString();
+
+    if (idx === -1) {
+      const restoredId = examId.startsWith('exam_') ? examId : `exam_${examId}`;
+      const effectiveOwner =
+        ownerUid || (typeof incoming.ownerUid === 'string' ? incoming.ownerUid : undefined);
+      const restored: Examination = {
+        id: restoredId,
+        ...(effectiveOwner ? { ownerUid: effectiveOwner } : {}),
+        revision: Math.max(1, Number(incoming.revision) || 1),
+        name:
+          typeof incoming.name === 'string' && incoming.name.trim()
+            ? incoming.name.trim()
+            : `Recovered Examination ${db.exams.length + 1}`,
+        status: incoming.status === 'published' || incoming.status === 'closed' ? incoming.status : 'draft',
+        createdAt: typeof incoming.createdAt === 'string' ? incoming.createdAt : now,
+        updatedAt: typeof incoming.updatedAt === 'string' ? incoming.updatedAt : now,
+        publishedAt: typeof incoming.publishedAt === 'string' ? incoming.publishedAt : null,
+        pdf: incoming.pdf ?? null,
+        pdfPreviewVerified: Boolean(incoming.pdfPreviewVerified),
+        audio: incoming.audio ?? {
+          mode: 'separate',
+          parts: {},
+          continuousFile: null,
+          segments: createDefaultSegments(),
+        },
+        structure: incoming.structure ?? createDefaultStructure(),
+        answerKey: incoming.answerKey ?? {
+          listening: {},
+          reading: {},
+          verified: false,
+          verifiedAt: null,
+          source: null,
+        },
+        session: incoming.session
+          ? {
+              ...incoming.session,
+              timerDisabled: Boolean(incoming.session.timerDisabled),
+              timerUpdatedAt: incoming.session.timerUpdatedAt ?? null,
+              timerUpdatedBy: incoming.session.timerUpdatedBy ?? null,
+              timerOverrideNote: incoming.session.timerOverrideNote ?? null,
+            }
+          : {
+              isOpen: false,
+              accessCode: generateAccessCode(),
+              durationMinutes: 110,
+              availableFrom: null,
+              availableUntil: null,
+              accessMode: 'open',
+              allowedStudentIds: [],
+            },
+      };
+
+      if (restored.status === 'published' && !evaluateReadiness(restored).isReady) {
+        restored.status = 'draft';
+        restored.session.isOpen = false;
+      }
+
+      getExamDir(restoredId);
+      db.exams.unshift(restored);
+      saveDatabase(db);
+      res.json({ exam: restored, readiness: evaluateReadiness(restored), restored: true });
+      return;
+    }
+
+    const current = db.exams[idx];
+    if (!assertExamOwnership(current, ownerUid)) {
+      res.status(403).json({ error: 'Access denied to another administrator’s examination.' });
+      return;
+    }
+
+    const currentRev = current.revision ?? 1;
+    if (!force) {
+      if (expectedRevision !== null && currentRev > expectedRevision) {
+        res.status(409).json({
+          error: 'Database has a newer revision.',
+          serverExam: current,
+          readiness: evaluateReadiness(current),
+        });
+        return;
+      }
+      if (baseUpdatedAt) {
+        const serverTs = Date.parse(current.updatedAt) || 0;
+        const baseTs = Date.parse(baseUpdatedAt) || 0;
+        if (serverTs > baseTs + 1000) {
+          res.status(409).json({
+            error: 'Database has a newer saved version.',
+            serverExam: current,
+            readiness: evaluateReadiness(current),
+          });
+          return;
+        }
+      }
+    }
+
+    const next: Examination = {
+      ...current,
+      ownerUid: current.ownerUid ?? ownerUid ?? (typeof incoming.ownerUid === 'string' ? incoming.ownerUid : undefined),
+      revision: Math.max(currentRev + 1, Number(incoming.revision) || 1),
+      name: typeof incoming.name === 'string' ? incoming.name : current.name,
+      pdf: incoming.pdf !== undefined ? incoming.pdf : current.pdf,
+      pdfPreviewVerified:
+        typeof incoming.pdfPreviewVerified === 'boolean'
+          ? incoming.pdfPreviewVerified
+          : current.pdfPreviewVerified,
+      audio: incoming.audio ? { ...current.audio, ...incoming.audio } : current.audio,
+      structure: incoming.structure ? { ...current.structure, ...incoming.structure } : current.structure,
+      answerKey: incoming.answerKey ? { ...current.answerKey, ...incoming.answerKey } : current.answerKey,
+      session: incoming.session
+        ? {
+            ...current.session,
+            ...incoming.session,
+            timerDisabled: current.session.timerDisabled,
+            timerUpdatedAt: current.session.timerUpdatedAt,
+            timerUpdatedBy: current.session.timerUpdatedBy,
+            timerOverrideNote: current.session.timerOverrideNote,
+          }
+        : current.session,
+      updatedAt: typeof incoming.updatedAt === 'string' && force ? incoming.updatedAt : now,
+    };
+
+    if (incoming.status === 'published') {
+      const readiness = evaluateReadiness(next);
+      if (readiness.isReady) {
+        next.status = 'published';
+        next.publishedAt = current.publishedAt ?? now;
+      }
+    } else if (incoming.status === 'draft' || incoming.status === 'closed') {
+      next.status = incoming.status;
+      if (incoming.status === 'closed') {
+        next.session.isOpen = false;
+      }
+    }
+
+    db.exams[idx] = next;
+    saveDatabase(db);
+    res.json({ exam: next, readiness: evaluateReadiness(next), restored: false });
+  });
+
+  // Rehydrate a persisted PDF/audio binary back onto Express disk (for OCR / streaming after container restart)
+  app.post('/api/exams/:id/rehydrate-file', (req, res) => {
+    const ownerUid = getReqOwnerUid(req);
+    const exam = db.exams.find((e) => e.id === req.params.id);
+    if (!exam) {
+      res.status(404).json({ error: 'Examination not found.' });
+      return;
+    }
+    if (!assertExamOwnership(exam, ownerUid)) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+
+    const rehydrateUpload = multer({
+      storage: multer.memoryStorage(),
+      limits: { fileSize: 200 * 1024 * 1024 },
+    });
+    rehydrateUpload.single('file')(req, res, (err) => {
+      if (err || !req.file) {
+        res.status(400).json({ error: err?.message || 'Missing file payload.' });
+        return;
+      }
+      const targetName = path.basename(String(req.body?.filename || req.file.originalname || 'file.bin'));
+      const examDir = getExamDir(exam.id);
+      const destPath = path.resolve(examDir, targetName);
+      if (!destPath.startsWith(examDir + path.sep)) {
+        res.status(400).json({ error: 'Invalid target filename.' });
+        return;
+      }
+      fs.writeFileSync(destPath, req.file.buffer);
+      res.json({ ok: true, filename: targetName });
+    });
+  });
+
   // Delete examination and associated files
   app.delete('/api/exams/:id', (req, res) => {
+    const ownerUid = getReqOwnerUid(req);
     const idx = db.exams.findIndex((e) => e.id === req.params.id);
     if (idx === -1) {
       res.status(404).json({ error: 'Examination not found.' });
+      return;
+    }
+    if (!assertExamOwnership(db.exams[idx], ownerUid)) {
+      res.status(403).json({ error: 'Access denied.' });
       return;
     }
     const examId = db.exams[idx].id;
@@ -521,8 +917,9 @@ async function startServer() {
     db.submissions = db.submissions.filter((s) => s.examId !== examId);
     saveDatabase(db);
 
-    const dir = path.join(UPLOADS_DIR, examId.replace(/[^a-zA-Z0-9_-]/g, ''));
-    if (fs.existsSync(dir)) {
+    const safeId = examId.replace(/[^a-zA-Z0-9_-]/g, '');
+    const dir = path.resolve(UPLOADS_DIR, safeId);
+    if (dir.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(dir)) {
       fs.rmSync(dir, { recursive: true, force: true });
     }
     res.json({ ok: true });
@@ -530,9 +927,21 @@ async function startServer() {
 
   // Upload or replace examination PDF
   app.post('/api/exams/:id/pdf', (req, res) => {
+    const ownerUid = getReqOwnerUid(req);
     const idx = db.exams.findIndex((e) => e.id === req.params.id);
     if (idx === -1) {
       res.status(404).json({ error: 'Examination not found.' });
+      return;
+    }
+    if (!assertExamOwnership(db.exams[idx], ownerUid)) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+
+    const idempotencyKey = getUploadIdempotencyKey(req, db.exams[idx].id);
+    const cached = getCachedUploadResult(idempotencyKey);
+    if (cached) {
+      res.json(cached);
       return;
     }
 
@@ -546,8 +955,14 @@ async function startServer() {
         return;
       }
 
-      const current = db.exams[idx];
-      if (current.pdf?.filename) {
+      const currentIdx = db.exams.findIndex((e) => e.id === req.params.id);
+      if (currentIdx === -1) {
+        res.status(404).json({ error: 'Examination not found.' });
+        return;
+      }
+
+      const current = db.exams[currentIdx];
+      if (current.pdf?.filename && current.pdf.filename !== req.file.filename) {
         removeFileQuietly(current.id, current.pdf.filename);
       }
 
@@ -573,18 +988,22 @@ async function startServer() {
 
       const updated: Examination = {
         ...current,
+        revision: (current.revision ?? 1) + 1,
         pdf: pdfMeta,
         pdfPreviewVerified: true,
         updatedAt: new Date().toISOString(),
       };
-      db.exams[idx] = updated;
+      db.exams[currentIdx] = updated;
       saveDatabase(db);
-      res.json({ exam: updated, pdf: pdfMeta });
+      const payload = { exam: updated, pdf: pdfMeta };
+      setCachedUploadResult(idempotencyKey, payload);
+      res.json(payload);
     });
   });
 
   // Analyze uploaded examination PDF to detect parts, mixed question formats, and page roles
   app.post('/api/exams/:id/analyze-structure', async (req, res) => {
+    const ownerUid = getReqOwnerUid(req);
     const idx = db.exams.findIndex((e) => e.id === req.params.id);
     if (idx === -1) {
       res.status(404).json({ error: 'Examination not found.' });
@@ -592,6 +1011,10 @@ async function startServer() {
     }
 
     const exam = db.exams[idx];
+    if (!assertExamOwnership(exam, ownerUid)) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
     if (!exam.pdf?.filename) {
       res.status(400).json({ error: 'Upload an examination PDF first.' });
       return;
@@ -654,6 +1077,7 @@ Set uncertain=true and explain uncertaintyReason if any question format or bound
           ],
         },
         config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -875,6 +1299,7 @@ Set uncertain=true and explain uncertaintyReason if any question format or bound
 
       const updated: Examination = {
         ...exam,
+        revision: (exam.revision ?? 1) + 1,
         pdf: updatedPdf,
         structure: nextStructure,
         updatedAt: new Date().toISOString(),
@@ -891,9 +1316,21 @@ Set uncertain=true and explain uncertaintyReason if any question format or bound
 
   // Upload single or multiple audio files (supports bulk upload & auto-recognition)
   app.post('/api/exams/:id/audio', (req, res) => {
+    const ownerUid = getReqOwnerUid(req);
     const idx = db.exams.findIndex((e) => e.id === req.params.id);
     if (idx === -1) {
       res.status(404).json({ error: 'Examination not found.' });
+      return;
+    }
+    if (!assertExamOwnership(db.exams[idx], ownerUid)) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+
+    const idempotencyKey = getUploadIdempotencyKey(req, db.exams[idx].id);
+    const cached = getCachedUploadResult(idempotencyKey);
+    if (cached) {
+      res.json(cached);
       return;
     }
 
@@ -909,7 +1346,13 @@ Set uncertain=true and explain uncertaintyReason if any question format or bound
         return;
       }
 
-      const current = db.exams[idx];
+      const currentIdx = db.exams.findIndex((e) => e.id === req.params.id);
+      if (currentIdx === -1) {
+        res.status(404).json({ error: 'Examination not found.' });
+        return;
+      }
+
+      const current = db.exams[currentIdx];
       let durations: number[] = [];
       try {
         if (req.body?.durations) {
@@ -959,7 +1402,7 @@ Set uncertain=true and explain uncertaintyReason if any question format or bound
             : detectListeningPartFromFilename(f.originalname);
 
         if (targetPart && (!updatedParts[targetPart] || explicitPart)) {
-          if (updatedParts[targetPart]?.filename) {
+          if (updatedParts[targetPart]?.filename && updatedParts[targetPart]?.filename !== f.filename) {
             removeFileQuietly(current.id, updatedParts[targetPart]?.filename);
           }
           updatedParts[targetPart] = meta;
@@ -971,6 +1414,7 @@ Set uncertain=true and explain uncertaintyReason if any question format or bound
 
       const updated: Examination = {
         ...current,
+        revision: (current.revision ?? 1) + 1,
         audio: {
           ...current.audio,
           mode: 'separate',
@@ -978,23 +1422,37 @@ Set uncertain=true and explain uncertaintyReason if any question format or bound
         },
         updatedAt: new Date().toISOString(),
       };
-      db.exams[idx] = updated;
+      db.exams[currentIdx] = updated;
       saveDatabase(db);
 
-      res.json({
+      const payload = {
         exam: updated,
         assigned,
         unassigned,
         skippedDuplicates,
-      });
+      };
+      setCachedUploadResult(idempotencyKey, payload);
+      res.json(payload);
     });
   });
 
   // Upload continuous complete listening audio file
   app.post('/api/exams/:id/audio/continuous', (req, res) => {
+    const ownerUid = getReqOwnerUid(req);
     const idx = db.exams.findIndex((e) => e.id === req.params.id);
     if (idx === -1) {
       res.status(404).json({ error: 'Examination not found.' });
+      return;
+    }
+    if (!assertExamOwnership(db.exams[idx], ownerUid)) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+
+    const idempotencyKey = getUploadIdempotencyKey(req, db.exams[idx].id);
+    const cached = getCachedUploadResult(idempotencyKey);
+    if (cached) {
+      res.json(cached);
       return;
     }
 
@@ -1008,8 +1466,14 @@ Set uncertain=true and explain uncertaintyReason if any question format or bound
         return;
       }
 
-      const current = db.exams[idx];
-      if (current.audio.continuousFile?.filename) {
+      const currentIdx = db.exams.findIndex((e) => e.id === req.params.id);
+      if (currentIdx === -1) {
+        res.status(404).json({ error: 'Examination not found.' });
+        return;
+      }
+
+      const current = db.exams[currentIdx];
+      if (current.audio.continuousFile?.filename && current.audio.continuousFile.filename !== req.file.filename) {
         removeFileQuietly(current.id, current.audio.continuousFile.filename);
       }
 
@@ -1040,6 +1504,7 @@ Set uncertain=true and explain uncertaintyReason if any question format or bound
 
       const updated: Examination = {
         ...current,
+        revision: (current.revision ?? 1) + 1,
         audio: {
           ...current.audio,
           mode: 'continuous',
@@ -1048,17 +1513,24 @@ Set uncertain=true and explain uncertaintyReason if any question format or bound
         },
         updatedAt: new Date().toISOString(),
       };
-      db.exams[idx] = updated;
+      db.exams[currentIdx] = updated;
       saveDatabase(db);
-      res.json({ exam: updated, file: meta });
+      const payload = { exam: updated, file: meta };
+      setCachedUploadResult(idempotencyKey, payload);
+      res.json(payload);
     });
   });
 
   // Chunked audio upload for large MP3/WAV/M4A files (supports retries without transcoding)
   app.post('/api/exams/:id/audio/chunk', (req, res) => {
+    const ownerUid = getReqOwnerUid(req);
     const idx = db.exams.findIndex((e) => e.id === req.params.id);
     if (idx === -1) {
       res.status(404).json({ error: 'Examination not found.' });
+      return;
+    }
+    if (!assertExamOwnership(db.exams[idx], ownerUid)) {
+      res.status(403).json({ error: 'Access denied.' });
       return;
     }
 
@@ -1085,9 +1557,21 @@ Set uncertain=true and explain uncertaintyReason if any question format or bound
   });
 
   app.post('/api/exams/:id/audio/chunk/complete', (req, res) => {
+    const ownerUid = getReqOwnerUid(req);
     const idx = db.exams.findIndex((e) => e.id === req.params.id);
     if (idx === -1) {
       res.status(404).json({ error: 'Examination not found.' });
+      return;
+    }
+    if (!assertExamOwnership(db.exams[idx], ownerUid)) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+
+    const idempotencyKey = getUploadIdempotencyKey(req, db.exams[idx].id);
+    const cached = getCachedUploadResult(idempotencyKey);
+    if (cached) {
+      res.json(cached);
       return;
     }
 
@@ -1127,23 +1611,29 @@ Set uncertain=true and explain uncertaintyReason if any question format or bound
 
     writeStream.on('finish', () => {
       fs.rmSync(chunkDir, { recursive: true, force: true });
+      const latestIdx = db.exams.findIndex((e) => e.id === req.params.id);
+      if (latestIdx === -1) {
+        res.status(404).json({ error: 'Examination not found.' });
+        return;
+      }
+      const latestExam = db.exams[latestIdx];
       const stat = fs.statSync(finalPath);
       const meta: AudioFileMetadata = {
         fileId: `aud_${crypto.randomBytes(4).toString('hex')}`,
         filename: finalFilename,
         originalName,
         size: stat.size,
-        url: `/api/files/${current.id}/${finalFilename}`,
+        url: `/api/files/${latestExam.id}/${finalFilename}`,
         durationSeconds,
         playable: true,
         uploadedAt: new Date().toISOString(),
       };
 
       if (mode === 'continuous') {
-        if (current.audio.continuousFile?.filename) {
-          removeFileQuietly(current.id, current.audio.continuousFile.filename);
+        if (latestExam.audio.continuousFile?.filename) {
+          removeFileQuietly(latestExam.id, latestExam.audio.continuousFile.filename);
         }
-        const segments = { ...current.audio.segments };
+        const segments = { ...latestExam.audio.segments };
         if (durationSeconds > 10) {
           const slice = Math.floor(durationSeconds / 6);
           for (let p = 1; p <= 6; p++) {
@@ -1155,13 +1645,16 @@ Set uncertain=true and explain uncertaintyReason if any question format or bound
           }
         }
         const updated: Examination = {
-          ...current,
-          audio: { ...current.audio, mode: 'continuous', continuousFile: meta, segments },
+          ...latestExam,
+          revision: (latestExam.revision ?? 1) + 1,
+          audio: { ...latestExam.audio, mode: 'continuous', continuousFile: meta, segments },
           updatedAt: new Date().toISOString(),
         };
-        db.exams[idx] = updated;
+        db.exams[latestIdx] = updated;
         saveDatabase(db);
-        res.json({ exam: updated, file: meta, assignedPart: null });
+        const payload = { exam: updated, file: meta, assignedPart: null };
+        setCachedUploadResult(idempotencyKey, payload);
+        res.json(payload);
         return;
       }
 
@@ -1170,24 +1663,27 @@ Set uncertain=true and explain uncertaintyReason if any question format or bound
           ? (explicitPart as ListeningPartNumber)
           : detectListeningPartFromFilename(originalName);
 
-      const updatedParts = { ...current.audio.parts };
+      const updatedParts = { ...latestExam.audio.parts };
       let assignedPart: ListeningPartNumber | null = null;
       if (targetPart && (!updatedParts[targetPart] || explicitPart)) {
         if (updatedParts[targetPart]?.filename) {
-          removeFileQuietly(current.id, updatedParts[targetPart]?.filename);
+          removeFileQuietly(latestExam.id, updatedParts[targetPart]?.filename);
         }
         updatedParts[targetPart] = meta;
         assignedPart = targetPart;
       }
 
       const updated: Examination = {
-        ...current,
-        audio: { ...current.audio, mode: 'separate', parts: updatedParts },
+        ...latestExam,
+        revision: (latestExam.revision ?? 1) + 1,
+        audio: { ...latestExam.audio, mode: 'separate', parts: updatedParts },
         updatedAt: new Date().toISOString(),
       };
-      db.exams[idx] = updated;
+      db.exams[latestIdx] = updated;
       saveDatabase(db);
-      res.json({ exam: updated, file: meta, assignedPart });
+      const payload = { exam: updated, file: meta, assignedPart };
+      setCachedUploadResult(idempotencyKey, payload);
+      res.json(payload);
     });
 
     writeStream.on('error', () => {
@@ -1197,6 +1693,7 @@ Set uncertain=true and explain uncertaintyReason if any question format or bound
 
   // Remove audio file for a specific part or continuous mode
   app.delete('/api/exams/:id/audio/:part', (req, res) => {
+    const ownerUid = getReqOwnerUid(req);
     const idx = db.exams.findIndex((e) => e.id === req.params.id);
     if (idx === -1) {
       res.status(404).json({ error: 'Examination not found.' });
@@ -1204,6 +1701,10 @@ Set uncertain=true and explain uncertaintyReason if any question format or bound
     }
 
     const current = db.exams[idx];
+    if (!assertExamOwnership(current, ownerUid)) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
     const partParam = String(req.params.part);
 
     if (partParam === 'continuous') {
@@ -1212,6 +1713,7 @@ Set uncertain=true and explain uncertaintyReason if any question format or bound
       }
       db.exams[idx] = {
         ...current,
+        revision: (current.revision ?? 1) + 1,
         audio: { ...current.audio, continuousFile: null },
         updatedAt: new Date().toISOString(),
       };
@@ -1230,6 +1732,7 @@ Set uncertain=true and explain uncertaintyReason if any question format or bound
       delete nextParts[partNum];
       db.exams[idx] = {
         ...current,
+        revision: (current.revision ?? 1) + 1,
         audio: { ...current.audio, parts: nextParts },
         updatedAt: new Date().toISOString(),
       };
@@ -1241,8 +1744,79 @@ Set uncertain=true and explain uncertaintyReason if any question format or bound
     res.status(400).json({ error: 'Invalid listening part.' });
   });
 
-  // OCR Answer Key Extraction from PDF or Image via Gemini API
+  // Step 1 (fast upload): Persist uploaded answer-key PDF or image cleanly before OCR extraction
+  app.post('/api/exams/:id/answer-key/upload', (req, res) => {
+    const ownerUid = getReqOwnerUid(req);
+    const exam = db.exams.find((e) => e.id === req.params.id);
+    if (!exam) {
+      res.status(404).json({ error: 'Examination not found.' });
+      return;
+    }
+    if (!assertExamOwnership(exam, ownerUid)) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+
+    const idempotencyKey = getUploadIdempotencyKey(req, exam.id);
+    const cached = getCachedUploadResult(idempotencyKey);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+
+    ocrFileUpload.single('file')(req, res, (err) => {
+      if (err) {
+        res.status(400).json({ error: err.message || 'Failed to read uploaded answer-key file.' });
+        return;
+      }
+      if (!req.file || req.file.size === 0) {
+        res.status(400).json({ error: 'No non-empty answer-key file received.' });
+        return;
+      }
+
+      const ext = path.extname(req.file.originalname).toLowerCase() || '.pdf';
+      const base = path
+        .basename(req.file.originalname, ext)
+        .replace(/[^a-zA-Z0-9_-]/g, '_')
+        .slice(0, 48);
+      const savedFilename = `answer_key_${base}_${crypto.randomBytes(4).toString('hex')}${ext}`;
+      const examDir = getExamDir(exam.id);
+      const destPath = path.resolve(examDir, savedFilename);
+      if (!destPath.startsWith(examDir + path.sep)) {
+        res.status(400).json({ error: 'Invalid answer-key filename.' });
+        return;
+      }
+
+      fs.writeFileSync(destPath, req.file.buffer);
+      const mimeType =
+        ext === '.png' || req.file.mimetype === 'image/png'
+          ? 'image/png'
+          : ext === '.jpg' || ext === '.jpeg' || req.file.mimetype === 'image/jpeg'
+          ? 'image/jpeg'
+          : ext === '.webp' || req.file.mimetype === 'image/webp'
+          ? 'image/webp'
+          : 'application/pdf';
+
+      const payload = {
+        ok: true,
+        file: {
+          fileId: `ak_${crypto.randomBytes(4).toString('hex')}`,
+          filename: savedFilename,
+          originalName: req.file.originalname,
+          size: req.file.size,
+          mimeType,
+          url: `/api/files/${exam.id}/${savedFilename}`,
+          uploadedAt: new Date().toISOString(),
+        },
+      };
+      setCachedUploadResult(idempotencyKey, payload);
+      res.json(payload);
+    });
+  });
+
+  // Step 2 (OCR processing): Extract Answer Key from uploaded file, saved answer-key file, or exam PDF
   app.post('/api/exams/:id/extract-answer-key', (req, res) => {
+    const ownerUid = getReqOwnerUid(req);
     ocrFileUpload.single('file')(req, res, async (err) => {
       if (err) {
         res.status(400).json({ error: err.message || 'Failed to read uploaded file.' });
@@ -1252,6 +1826,10 @@ Set uncertain=true and explain uncertaintyReason if any question format or bound
       const exam = db.exams.find((e) => e.id === req.params.id);
       if (!exam) {
         res.status(404).json({ error: 'Examination not found.' });
+        return;
+      }
+      if (!assertExamOwnership(exam, ownerUid)) {
+        res.status(403).json({ error: 'Access denied.' });
         return;
       }
 
@@ -1268,22 +1846,36 @@ Set uncertain=true and explain uncertaintyReason if any question format or bound
       let mimeType = 'application/pdf';
       let sourceKind: 'ocr_pdf' | 'ocr_image' = 'ocr_pdf';
 
-      if (req.file) {
-        fileBase64 = req.file.buffer.toString('base64');
-        const ext = path.extname(req.file.originalname).toLowerCase();
-        if (ext === '.png' || req.file.mimetype === 'image/png') {
+      const detectKindFromNameAndMime = (name: string, mime?: string) => {
+        const ext = path.extname(name).toLowerCase();
+        if (ext === '.png' || mime === 'image/png') {
           mimeType = 'image/png';
           sourceKind = 'ocr_image';
-        } else if (ext === '.jpg' || ext === '.jpeg' || req.file.mimetype === 'image/jpeg') {
+        } else if (ext === '.jpg' || ext === '.jpeg' || mime === 'image/jpeg') {
           mimeType = 'image/jpeg';
           sourceKind = 'ocr_image';
-        } else if (ext === '.webp' || req.file.mimetype === 'image/webp') {
+        } else if (ext === '.webp' || mime === 'image/webp') {
           mimeType = 'image/webp';
           sourceKind = 'ocr_image';
         } else {
           mimeType = 'application/pdf';
           sourceKind = 'ocr_pdf';
         }
+      };
+
+      if (req.file) {
+        fileBase64 = req.file.buffer.toString('base64');
+        detectKindFromNameAndMime(req.file.originalname, req.file.mimetype);
+      } else if (req.body?.uploadedFilename) {
+        const safeName = path.basename(String(req.body.uploadedFilename));
+        const examDir = getExamDir(exam.id);
+        const savedPath = path.resolve(examDir, safeName);
+        if (!savedPath.startsWith(examDir + path.sep) || !fs.existsSync(savedPath)) {
+          res.status(404).json({ error: 'Uploaded answer-key file not found on server. Please re-upload.' });
+          return;
+        }
+        fileBase64 = fs.readFileSync(savedPath).toString('base64');
+        detectKindFromNameAndMime(safeName);
       } else if (req.body?.useExamPdf && exam.pdf?.filename) {
         const examPdfPath = path.join(getExamDir(exam.id), exam.pdf.filename);
         if (!fs.existsSync(examPdfPath)) {
@@ -1333,6 +1925,7 @@ LAYOUT & EXTRACTION RULES:
             ],
           },
           config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.OBJECT,
@@ -1490,12 +2083,31 @@ LAYOUT & EXTRACTION RULES:
     });
   });
 
-  // Student roster management
-  app.get('/api/students', (_req, res) => {
-    res.json({ students: db.students });
+  // Student roster management (scoped per ownerUid when provided)
+  app.get('/api/students', (req, res) => {
+    const ownerUid = getReqOwnerUid(req);
+    const visibleStudents = ownerUid
+      ? db.students.filter((s) => s.ownerUid === ownerUid)
+      : db.students;
+    res.json({ students: visibleStudents });
+  });
+
+  app.put('/api/students/sync', (req, res) => {
+    const ownerUid = getReqOwnerUid(req);
+    const incoming = Array.isArray(req.body?.students) ? (req.body.students as Student[]) : [];
+    if (!ownerUid) {
+      res.status(400).json({ error: 'Owner UID required for roster synchronization.' });
+      return;
+    }
+    const otherStudents = db.students.filter((s) => s.ownerUid !== ownerUid);
+    const normalized = incoming.map((s) => ({ ...s, ownerUid }));
+    db.students = [...normalized, ...otherStudents];
+    saveDatabase(db);
+    res.json({ ok: true, count: normalized.length });
   });
 
   app.post('/api/students', (req, res) => {
+    const ownerUid = getReqOwnerUid(req);
     const fullName = String(req.body?.fullName || '').trim();
     const email = String(req.body?.email || '').trim();
     const studentCode = String(req.body?.studentCode || '').trim().toUpperCase();
@@ -1508,6 +2120,7 @@ LAYOUT & EXTRACTION RULES:
 
     const student: Student = {
       id: `stu_${crypto.randomBytes(4).toString('hex')}`,
+      ...(ownerUid ? { ownerUid } : {}),
       fullName,
       email,
       studentCode,
@@ -1520,9 +2133,14 @@ LAYOUT & EXTRACTION RULES:
   });
 
   app.delete('/api/students/:id', (req, res) => {
+    const ownerUid = getReqOwnerUid(req);
     const idx = db.students.findIndex((s) => s.id === req.params.id);
     if (idx === -1) {
       res.status(404).json({ error: 'Student not found.' });
+      return;
+    }
+    if (ownerUid && db.students[idx].ownerUid && db.students[idx].ownerUid !== ownerUid) {
+      res.status(403).json({ error: 'Access denied.' });
       return;
     }
     db.students.splice(idx, 1);
@@ -1838,12 +2456,21 @@ LAYOUT & EXTRACTION RULES:
     res.json({ exam: sanitizedExam });
   });
 
-  // Submissions & Scoring Engine
+  // Submissions & Scoring Engine (scoped per ownerUid when provided)
   app.get('/api/submissions', (req, res) => {
+    const ownerUid = getReqOwnerUid(req);
     const examId = req.query.examId ? String(req.query.examId) : null;
-    const filtered = examId
-      ? db.submissions.filter((s) => s.examId === examId)
-      : db.submissions;
+    let filtered = db.submissions;
+    if (ownerUid) {
+      filtered = filtered.filter((s) => {
+        if (s.ownerUid) return s.ownerUid === ownerUid;
+        const parent = db.exams.find((e) => e.id === s.examId);
+        return parent?.ownerUid === ownerUid;
+      });
+    }
+    if (examId) {
+      filtered = filtered.filter((s) => s.examId === examId);
+    }
     res.json({ submissions: filtered });
   });
 
@@ -1861,6 +2488,7 @@ LAYOUT & EXTRACTION RULES:
 
     const submission: Submission = {
       id: `sub_${crypto.randomBytes(5).toString('hex')}`,
+      ...(exam.ownerUid ? { ownerUid: exam.ownerUid } : {}),
       examId: exam.id,
       examName: exam.name,
       studentName: String(req.body?.studentName || 'Candidate').trim(),
@@ -1881,6 +2509,34 @@ LAYOUT & EXTRACTION RULES:
 
     res.status(201).json({ submission });
   });
+
+  // Guarantee /api/* never falls through to Vite SPA HTML (200 OK) or HTML error pages
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (req.path.startsWith('/api')) {
+        const status =
+          typeof (err as { status?: number })?.status === 'number'
+            ? (err as { status: number }).status
+            : 500;
+        const message =
+          err instanceof Error ? err.message : 'Unexpected server API error.';
+        if (!res.headersSent) {
+          res.status(status).json({ error: message });
+        }
+        return;
+      }
+      next(err);
+    }
+  );
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
@@ -1918,9 +2574,12 @@ LAYOUT & EXTRACTION RULES:
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`SAFFRON server listening on http://0.0.0.0:${PORT}`);
   });
+  server.requestTimeout = 5 * 60 * 1000;
+  server.headersTimeout = 65 * 1000;
+  server.keepAliveTimeout = 65 * 1000;
 }
 
 startServer();

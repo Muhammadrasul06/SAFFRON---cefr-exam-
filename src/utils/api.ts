@@ -12,14 +12,118 @@ import type {
   UnmappedAnswerItem,
 } from '../types/exam';
 
+import { fetchPublishedSessionByCodeFromFirestore } from '../lib/firestoreStore';
+
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 export { pdfjsLib };
+
+let activeOwnerUid: string | null = null;
+
+export function setApiOwnerUid(uid: string | null): void {
+  activeOwnerUid = uid;
+}
+
+export function getApiOwnerUid(): string | null {
+  return activeOwnerUid;
+}
+
+export function withOwnerHeaders(base?: HeadersInit): Headers {
+  const headers = new Headers(base);
+  if (activeOwnerUid) {
+    headers.set('X-Saffron-Owner-Uid', activeOwnerUid);
+  }
+  return headers;
+}
 
 export interface UploadByteProgress {
   percent: number;
   loadedBytes: number;
   totalBytes: number;
+}
+
+export class HttpStatusError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'HttpStatusError';
+    this.status = status;
+  }
+}
+
+export function generateUploadId(prefix = 'upl'): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function parseResponsePayload<T>(
+  status: number,
+  contentType: string | null,
+  rawText: string,
+  endpointLabel: string
+): T {
+  const trimmed = rawText.trim();
+  const isHttpOk = status >= 200 && status < 300;
+  const ct = (contentType || '').toLowerCase();
+
+  if (!trimmed) {
+    throw new HttpStatusError(
+      isHttpOk
+        ? `Server returned an empty HTTP ${status} response for ${endpointLabel}. Please retry.`
+        : `Server returned an empty error response (HTTP ${status}) for ${endpointLabel}.`,
+      status
+    );
+  }
+
+  if (ct.includes('text/html') || /^<!doctype/i.test(trimmed) || /^<html/i.test(trimmed)) {
+    throw new HttpStatusError(
+      `Endpoint ${endpointLabel} returned an HTML page instead of JSON (HTTP ${status}). The API route may have timed out or missed the server.`,
+      status
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    throw new HttpStatusError(
+      isHttpOk
+        ? `Server returned malformed JSON (HTTP ${status}) for ${endpointLabel}.`
+        : `Request failed (HTTP ${status}) for ${endpointLabel}: ${trimmed.slice(0, 140)}`,
+      status
+    );
+  }
+
+  if (parsed && typeof parsed === 'object') {
+    const rec = parsed as Record<string, unknown>;
+    if (typeof rec.error === 'string' && rec.error.trim().length > 0 && rec.ok !== true) {
+      throw new HttpStatusError(rec.error, status);
+    }
+  }
+
+  if (!isHttpOk) {
+    throw new HttpStatusError(`Request failed (HTTP ${status}) for ${endpointLabel}.`, status);
+  }
+
+  return parsed as T;
+}
+
+async function fetchJsonSafe<T>(
+  url: string,
+  init: RequestInit,
+  endpointLabel: string
+): Promise<T> {
+  const headers = withOwnerHeaders(init.headers);
+  if (!headers.has('Accept')) {
+    headers.set('Accept', 'application/json');
+  }
+  const res = await fetch(url, { ...init, headers });
+  const rawText = await res.text();
+  return parseResponsePayload<T>(
+    res.status,
+    res.headers.get('content-type'),
+    rawText,
+    endpointLabel
+  );
 }
 
 export async function inspectPdfFile(
@@ -28,17 +132,14 @@ export async function inspectPdfFile(
 ): Promise<{ totalPages: number }> {
   const buffer = await file.arrayBuffer();
   const loadingTask = pdfjsLib.getDocument({ data: buffer });
-  const pdf = await loadingTask.promise;
-  const totalPages = pdf.numPages;
-
-  // Verify page metadata incrementally so the admin sees page-by-page extraction progress
-  for (let p = 1; p <= totalPages; p++) {
-    await pdf.getPage(p);
-    onPageProgress?.(p, totalPages);
+  try {
+    const pdf = await loadingTask.promise;
+    const totalPages = Math.max(1, Number(pdf.numPages) || 1);
+    onPageProgress?.(totalPages, totalPages);
+    return { totalPages };
+  } finally {
+    await loadingTask.destroy().catch(() => {});
   }
-
-  await loadingTask.destroy();
-  return { totalPages };
 }
 
 export function inspectAudioFile(file: File): Promise<{ durationSeconds: number; playable: boolean }> {
@@ -76,38 +177,60 @@ function xhrUpload<T>(
   url: string,
   formData: FormData,
   totalFallbackBytes: number,
-  onProgress?: (info: UploadByteProgress) => void
+  options?: {
+    onProgress?: (info: UploadByteProgress) => void;
+    uploadId?: string;
+    timeoutMs?: number;
+    endpointLabel?: string;
+  }
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', url, true);
+    xhr.timeout = options?.timeoutMs ?? 120000;
+    xhr.setRequestHeader('Accept', 'application/json');
+    if (activeOwnerUid) {
+      xhr.setRequestHeader('X-Saffron-Owner-Uid', activeOwnerUid);
+    }
+    if (options?.uploadId) {
+      xhr.setRequestHeader('X-Upload-Id', options.uploadId);
+    }
 
     xhr.upload.onprogress = (event) => {
-      if (!onProgress) return;
+      if (!options?.onProgress) return;
       const total = event.lengthComputable ? event.total : totalFallbackBytes;
       const loaded = Math.min(total, event.loaded);
       const percent = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 0;
-      onProgress({ percent, loadedBytes: loaded, totalBytes: total });
+      options.onProgress({ percent, loadedBytes: loaded, totalBytes: total });
     };
 
     xhr.onload = () => {
-      if (onProgress) {
-        onProgress({
+      if (options?.onProgress) {
+        options.onProgress({
           percent: 100,
           loadedBytes: totalFallbackBytes,
           totalBytes: totalFallbackBytes,
         });
       }
       try {
-        const parsed = JSON.parse(xhr.responseText || '{}');
-        if (xhr.status >= 200 && xhr.status < 300) {
-          resolve(parsed as T);
-        } else {
-          reject(new Error(parsed.error || `Upload failed (${xhr.status})`));
-        }
-      } catch {
-        reject(new Error(`Upload failed (${xhr.status})`));
+        const parsed = parseResponsePayload<T>(
+          xhr.status,
+          xhr.getResponseHeader('content-type'),
+          xhr.responseText || '',
+          options?.endpointLabel || url
+        );
+        resolve(parsed);
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error(`Upload failed (${xhr.status})`));
       }
+    };
+
+    xhr.ontimeout = () => {
+      reject(new Error('Upload request timed out before the server responded. Please retry.'));
+    };
+
+    xhr.onabort = () => {
+      reject(new Error('Upload was cancelled.'));
     };
 
     xhr.onerror = () => {
@@ -140,7 +263,7 @@ export async function runWithConcurrency<T, R>(
 export async function fetchExams(): Promise<
   Array<Examination & { readiness: ReadinessReport; submissionCount: number }>
 > {
-  const res = await fetch('/api/exams');
+  const res = await fetch('/api/exams', { headers: withOwnerHeaders() });
   if (!res.ok) throw new Error('Failed to load examinations.');
   const data = await res.json();
   return data.exams;
@@ -149,7 +272,7 @@ export async function fetchExams(): Promise<
 export async function createExamination(name?: string): Promise<Examination> {
   const res = await fetch('/api/exams', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: withOwnerHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ name }),
   });
   const data = await res.json();
@@ -160,63 +283,200 @@ export async function createExamination(name?: string): Promise<Examination> {
 export async function fetchExamination(
   id: string
 ): Promise<{ exam: Examination; readiness: ReadinessReport }> {
-  const res = await fetch(`/api/exams/${encodeURIComponent(id)}`);
+  const res = await fetch(`/api/exams/${encodeURIComponent(id)}`, {
+    headers: withOwnerHeaders(),
+  });
   const data = await res.json();
   if (!res.ok) throw new Error(data.error || 'Failed to load examination.');
   return data;
 }
 
+export class ApiSyncError extends Error {
+  kind: 'offline' | 'conflict' | 'failed';
+  serverExam?: Examination;
+  status?: number;
+
+  constructor(
+    message: string,
+    kind: 'offline' | 'conflict' | 'failed',
+    serverExam?: Examination,
+    status?: number
+  ) {
+    super(message);
+    this.name = 'ApiSyncError';
+    this.kind = kind;
+    this.serverExam = serverExam;
+    this.status = status;
+  }
+}
+
 export async function updateExamination(
   id: string,
-  patch: Partial<Examination>
+  patch: Partial<Examination> & { expectedRevision?: number }
 ): Promise<{ exam: Examination; readiness: ReadinessReport }> {
-  const res = await fetch(`/api/exams/${encodeURIComponent(id)}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(patch),
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || 'Failed to save examination.');
-  return data;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new ApiSyncError('Browser is offline. Changes preserved locally.', 'offline');
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(`/api/exams/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: withOwnerHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(patch),
+    });
+  } catch {
+    throw new ApiSyncError(
+      'Unable to reach server. Changes are safely preserved locally.',
+      'offline'
+    );
+  }
+
+  let data: { error?: string; exam?: Examination; serverExam?: Examination; readiness?: ReadinessReport } = {};
+  try {
+    data = await res.json();
+  } catch {
+    // Non-JSON response
+  }
+
+  if (res.status === 409) {
+    throw new ApiSyncError(
+      data.error || 'Database has a newer revision.',
+      'conflict',
+      data.serverExam,
+      409
+    );
+  }
+  if (!res.ok || !data.exam || !data.readiness) {
+    throw new ApiSyncError(
+      data.error || `Failed to save examination (${res.status}).`,
+      res.status === 502 || res.status === 503 || res.status === 504 ? 'offline' : 'failed',
+      undefined,
+      res.status
+    );
+  }
+  return { exam: data.exam, readiness: data.readiness };
+}
+
+export async function syncExaminationToDb(
+  id: string,
+  payload: {
+    exam: Examination;
+    baseUpdatedAt?: string | null;
+    expectedRevision?: number;
+    force?: boolean;
+    keepalive?: boolean;
+  }
+): Promise<{ exam: Examination; readiness: ReadinessReport; restored?: boolean }> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new ApiSyncError('Browser is offline. Changes preserved locally.', 'offline');
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(`/api/exams/${encodeURIComponent(id)}/sync`, {
+      method: 'PUT',
+      headers: withOwnerHeaders({ 'Content-Type': 'application/json' }),
+      keepalive: Boolean(payload.keepalive),
+      body: JSON.stringify({
+        exam: payload.exam,
+        baseUpdatedAt: payload.baseUpdatedAt ?? null,
+        ...(payload.expectedRevision !== undefined
+          ? { expectedRevision: payload.expectedRevision }
+          : {}),
+        force: Boolean(payload.force),
+      }),
+    });
+  } catch {
+    throw new ApiSyncError(
+      'Unable to reach server. Changes are safely preserved locally.',
+      'offline'
+    );
+  }
+
+  let data: { error?: string; exam?: Examination; serverExam?: Examination; readiness?: ReadinessReport; restored?: boolean } = {};
+  try {
+    data = await res.json();
+  } catch {
+    // Non-JSON error body (e.g., 502/503 proxy failure)
+  }
+
+  if (res.status === 409) {
+    throw new ApiSyncError(
+      data.error || 'Database has a newer version.',
+      'conflict',
+      data.serverExam,
+      409
+    );
+  }
+  if (!res.ok || !data.exam || !data.readiness) {
+    throw new ApiSyncError(
+      data.error || `Server save failed (${res.status}).`,
+      res.status === 502 || res.status === 503 || res.status === 504 ? 'offline' : 'failed',
+      undefined,
+      res.status
+    );
+  }
+
+  return {
+    exam: data.exam,
+    readiness: data.readiness,
+    restored: data.restored,
+  };
 }
 
 export async function deleteExamination(id: string): Promise<void> {
   const res = await fetch(`/api/exams/${encodeURIComponent(id)}`, {
     method: 'DELETE',
+    headers: withOwnerHeaders(),
   });
-  if (!res.ok) throw new Error('Failed to delete examination.');
+  if (!res.ok && res.status !== 404) {
+    throw new Error('Failed to delete examination.');
+  }
 }
 
 export async function uploadExamPdf(
   examId: string,
   file: File,
   totalPages: number,
-  onProgress?: (info: UploadByteProgress) => void
+  onProgress?: (info: UploadByteProgress) => void,
+  uploadId?: string
 ): Promise<{ exam: Examination }> {
   const fd = new FormData();
   fd.append('totalPages', String(totalPages));
   fd.append('file', file);
-  return xhrUpload<{ exam: Examination }>(
+  const data = await xhrUpload<{ exam?: Examination }>(
     `/api/exams/${encodeURIComponent(examId)}/pdf`,
     fd,
     file.size,
-    onProgress
+    {
+      onProgress,
+      uploadId: uploadId || generateUploadId('pdf'),
+      endpointLabel: 'PDF upload',
+    }
   );
+  if (!data?.exam?.pdf) {
+    throw new Error('Server did not return uploaded PDF metadata.');
+  }
+  return { exam: data.exam };
 }
 
 export async function analyzePdfStructure(
   examId: string
 ): Promise<{ exam: Examination; readiness: ReadinessReport }> {
-  const res = await fetch(`/api/exams/${encodeURIComponent(examId)}/analyze-structure`, {
-    method: 'POST',
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || 'PDF structure recognition failed.');
-  return data;
+  const data = await fetchJsonSafe<{ exam?: Examination; readiness?: ReadinessReport }>(
+    `/api/exams/${encodeURIComponent(examId)}/analyze-structure`,
+    { method: 'POST' },
+    'PDF structure analysis'
+  );
+  if (!data?.exam || !data?.readiness) {
+    throw new Error('PDF structure analysis returned an incomplete response.');
+  }
+  return { exam: data.exam, readiness: data.readiness };
 }
 
-const CHUNK_THRESHOLD_BYTES = 4 * 1024 * 1024; // 4 MB
-const CHUNK_SIZE_BYTES = 2 * 1024 * 1024; // 2 MB
+const CHUNK_THRESHOLD_BYTES = 16 * 1024 * 1024; // 16 MB
+const CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB
 
 export async function uploadSingleAudioSmart(
   examId: string,
@@ -225,6 +485,7 @@ export async function uploadSingleAudioSmart(
   options: {
     mode: 'separate' | 'continuous';
     part?: ListeningPartNumber;
+    uploadId?: string;
   },
   onProgress?: (info: UploadByteProgress) => void
 ): Promise<{
@@ -233,18 +494,27 @@ export async function uploadSingleAudioSmart(
   unassigned: AudioFileMetadata[];
   skippedDuplicates: string[];
 }> {
-  // Small/medium files: fast direct XHR upload
+  const stableUploadId = options.uploadId || generateUploadId('aud');
+
+  // Direct single-request XHR upload up to 16 MB for optimal throughput
   if (file.size <= CHUNK_THRESHOLD_BYTES) {
     if (options.mode === 'continuous') {
       const fd = new FormData();
       fd.append('duration', String(durationSeconds));
       fd.append('file', file);
-      const res = await xhrUpload<{ exam: Examination; file: AudioFileMetadata }>(
+      const res = await xhrUpload<{ exam?: Examination; file?: AudioFileMetadata }>(
         `/api/exams/${encodeURIComponent(examId)}/audio/continuous`,
         fd,
         file.size,
-        onProgress
+        {
+          onProgress,
+          uploadId: stableUploadId,
+          endpointLabel: 'Continuous audio upload',
+        }
       );
+      if (!res?.exam) {
+        throw new Error('Server did not return updated examination after continuous audio upload.');
+      }
       return { exam: res.exam, assigned: [], unassigned: [], skippedDuplicates: [] };
     }
 
@@ -252,16 +522,29 @@ export async function uploadSingleAudioSmart(
     if (options.part) fd.append('part', String(options.part));
     fd.append('durations', JSON.stringify([durationSeconds]));
     fd.append('files', file);
-    return xhrUpload(
-      `/api/exams/${encodeURIComponent(examId)}/audio`,
-      fd,
-      file.size,
-      onProgress
-    );
+    const res = await xhrUpload<{
+      exam?: Examination;
+      assigned?: Array<{ file: AudioFileMetadata; part: ListeningPartNumber }>;
+      unassigned?: AudioFileMetadata[];
+      skippedDuplicates?: string[];
+    }>(`/api/exams/${encodeURIComponent(examId)}/audio`, fd, file.size, {
+      onProgress,
+      uploadId: stableUploadId,
+      endpointLabel: options.part ? `Part ${options.part} audio upload` : 'Audio upload',
+    });
+    if (!res?.exam) {
+      throw new Error('Server did not return updated examination after audio upload.');
+    }
+    return {
+      exam: res.exam,
+      assigned: Array.isArray(res.assigned) ? res.assigned : [],
+      unassigned: Array.isArray(res.unassigned) ? res.unassigned : [],
+      skippedDuplicates: Array.isArray(res.skippedDuplicates) ? res.skippedDuplicates : [],
+    };
   }
 
-  // Large files: resilient chunked upload with automatic per-chunk retry
-  const uploadId = `chk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  // Large files (>16 MB): resilient chunked upload with automatic per-chunk retry & idempotency
+  const safeChunkUploadId = `chk_${stableUploadId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
   const totalChunks = Math.ceil(file.size / CHUNK_SIZE_BYTES);
   let uploadedBytes = 0;
 
@@ -274,7 +557,7 @@ export async function uploadSingleAudioSmart(
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const fd = new FormData();
-        fd.append('uploadId', uploadId);
+        fd.append('uploadId', safeChunkUploadId);
         fd.append('chunkIndex', String(i));
         fd.append('chunk', slice, `${file.name}.part${i}`);
 
@@ -282,14 +565,17 @@ export async function uploadSingleAudioSmart(
           `/api/exams/${encodeURIComponent(examId)}/audio/chunk`,
           fd,
           slice.size,
-          (chunkInfo) => {
-            if (!onProgress) return;
-            const currentTotal = Math.min(file.size, uploadedBytes + chunkInfo.loadedBytes);
-            onProgress({
-              percent: Math.min(98, Math.round((currentTotal / file.size) * 100)),
-              loadedBytes: currentTotal,
-              totalBytes: file.size,
-            });
+          {
+            endpointLabel: `Audio chunk ${i + 1}/${totalChunks}`,
+            onProgress: (chunkInfo) => {
+              if (!onProgress) return;
+              const currentTotal = Math.min(file.size, uploadedBytes + chunkInfo.loadedBytes);
+              onProgress({
+                percent: Math.min(98, Math.round((currentTotal / file.size) * 100)),
+                loadedBytes: currentTotal,
+                totalBytes: file.size,
+              });
+            },
           }
         );
         lastErr = null;
@@ -304,24 +590,32 @@ export async function uploadSingleAudioSmart(
     uploadedBytes += slice.size;
   }
 
-  const completeRes = await fetch(
+  const completeData = await fetchJsonSafe<{
+    exam?: Examination;
+    file?: AudioFileMetadata;
+    assignedPart?: ListeningPartNumber | null;
+  }>(
     `/api/exams/${encodeURIComponent(examId)}/audio/chunk/complete`,
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Upload-Id': stableUploadId,
+      },
       body: JSON.stringify({
-        uploadId,
+        uploadId: safeChunkUploadId,
         originalName: file.name,
         totalChunks,
         durationSeconds,
         mode: options.mode,
         part: options.part,
       }),
-    }
+    },
+    'Audio chunk assembly'
   );
-  const completeData = await completeRes.json();
-  if (!completeRes.ok) {
-    throw new Error(completeData.error || 'Failed to assemble audio chunks.');
+
+  if (!completeData?.exam || !completeData?.file) {
+    throw new Error('Server did not confirm assembled audio file.');
   }
 
   onProgress?.({ percent: 100, loadedBytes: file.size, totalBytes: file.size });
@@ -350,59 +644,124 @@ export async function deleteExamAudio(
   examId: string,
   part: ListeningPartNumber | 'continuous'
 ): Promise<{ exam: Examination }> {
-  const res = await fetch(
+  const data = await fetchJsonSafe<{ exam?: Examination }>(
     `/api/exams/${encodeURIComponent(examId)}/audio/${part}`,
-    { method: 'DELETE' }
+    { method: 'DELETE' },
+    'Remove audio'
   );
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || 'Failed to remove audio.');
-  return data;
+  if (!data?.exam) {
+    throw new Error('Server did not confirm audio removal.');
+  }
+  return { exam: data.exam };
 }
 
-export async function extractAnswerKeyViaOcr(
+export interface UploadedAnswerKeyFile {
+  fileId: string;
+  filename: string;
+  originalName: string;
+  size: number;
+  mimeType: string;
+  url: string;
+  uploadedAt: string;
+}
+
+export async function uploadAnswerKeyFile(
   examId: string,
-  file?: File,
-  useExamPdf?: boolean,
-  onUploadProgress?: (info: UploadByteProgress) => void
-): Promise<{
+  file: File,
+  onProgress?: (info: UploadByteProgress) => void,
+  uploadId?: string
+): Promise<UploadedAnswerKeyFile> {
+  const fd = new FormData();
+  fd.append('file', file);
+  const data = await xhrUpload<{ ok?: boolean; file?: UploadedAnswerKeyFile }>(
+    `/api/exams/${encodeURIComponent(examId)}/answer-key/upload`,
+    fd,
+    file.size,
+    {
+      onProgress,
+      uploadId: uploadId || generateUploadId('ak'),
+      endpointLabel: 'Answer key upload',
+    }
+  );
+  if (!data?.ok || !data?.file?.filename) {
+    throw new Error('Answer key file transfer did not return a valid file confirmation.');
+  }
+  return data.file;
+}
+
+export interface AnswerKeyOcrResult {
   source: 'ocr_pdf' | 'ocr_image';
   listening: Record<number, AnswerEntry>;
   reading: Record<number, AnswerEntry>;
   duplicateFlags: Array<{ section: 'listening' | 'reading'; questionNumber: number; values: string[] }>;
   unmappedItems: UnmappedAnswerItem[];
   extractedCount: number;
-}> {
-  const fd = new FormData();
-  if (file) {
-    fd.append('file', file);
-    return xhrUpload(
-      `/api/exams/${encodeURIComponent(examId)}/extract-answer-key`,
-      fd,
-      file.size,
-      onUploadProgress
+}
+
+export async function extractAnswerKeyViaOcr(
+  examId: string,
+  options: {
+    file?: File;
+    uploadedFilename?: string;
+    useExamPdf?: boolean;
+    onUploadProgress?: (info: UploadByteProgress) => void;
+  }
+): Promise<AnswerKeyOcrResult> {
+  const url = `/api/exams/${encodeURIComponent(examId)}/extract-answer-key`;
+  let data: Partial<AnswerKeyOcrResult>;
+
+  if (options.file) {
+    const fd = new FormData();
+    fd.append('file', options.file);
+    data = await xhrUpload<Partial<AnswerKeyOcrResult>>(url, fd, options.file.size, {
+      onProgress: options.onUploadProgress,
+      timeoutMs: 180000,
+      endpointLabel: 'Answer key OCR',
+    });
+  } else {
+    data = await fetchJsonSafe<Partial<AnswerKeyOcrResult>>(
+      url,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(options.uploadedFilename ? { uploadedFilename: options.uploadedFilename } : {}),
+          ...(options.useExamPdf ? { useExamPdf: true } : {}),
+        }),
+      },
+      'Answer key OCR'
     );
   }
 
-  if (useExamPdf) {
-    fd.append('useExamPdf', 'true');
+  if (!data || typeof data.listening !== 'object' || typeof data.reading !== 'object') {
+    throw new Error('Answer key OCR returned an incomplete payload. Please retry extraction.');
   }
-  const res = await fetch(
-    `/api/exams/${encodeURIComponent(examId)}/extract-answer-key`,
-    {
-      method: 'POST',
-      body: fd,
-    }
-  );
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || 'Answer key extraction failed.');
-  return data;
+
+  return {
+    source: data.source === 'ocr_image' ? 'ocr_image' : 'ocr_pdf',
+    listening: data.listening ?? {},
+    reading: data.reading ?? {},
+    duplicateFlags: Array.isArray(data.duplicateFlags) ? data.duplicateFlags : [],
+    unmappedItems: Array.isArray(data.unmappedItems) ? data.unmappedItems : [],
+    extractedCount: Number(data.extractedCount) || 0,
+  };
 }
 
 export async function fetchStudents(): Promise<Student[]> {
-  const res = await fetch('/api/students');
+  const res = await fetch('/api/students', { headers: withOwnerHeaders() });
   if (!res.ok) throw new Error('Failed to load students.');
   const data = await res.json();
   return data.students;
+}
+
+export async function syncStudentsToServer(students: Student[]): Promise<void> {
+  if (!activeOwnerUid) return;
+  const res = await fetch('/api/students/sync', {
+    method: 'PUT',
+    headers: withOwnerHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ students }),
+  });
+  if (!res.ok) throw new Error('Failed to sync student roster.');
 }
 
 export async function createStudent(payload: {
@@ -413,7 +772,7 @@ export async function createStudent(payload: {
 }): Promise<Student> {
   const res = await fetch('/api/students', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: withOwnerHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
   });
   const data = await res.json();
@@ -424,15 +783,16 @@ export async function createStudent(payload: {
 export async function deleteStudent(id: string): Promise<void> {
   const res = await fetch(`/api/students/${encodeURIComponent(id)}`, {
     method: 'DELETE',
+    headers: withOwnerHeaders(),
   });
-  if (!res.ok) throw new Error('Failed to delete student.');
+  if (!res.ok && res.status !== 404) throw new Error('Failed to delete student.');
 }
 
 export async function fetchSubmissions(examId?: string): Promise<Submission[]> {
   const url = examId
     ? `/api/submissions?examId=${encodeURIComponent(examId)}`
     : '/api/submissions';
-  const res = await fetch(url);
+  const res = await fetch(url, { headers: withOwnerHeaders() });
   if (!res.ok) throw new Error('Failed to load submissions.');
   const data = await res.json();
   return data.submissions;
@@ -448,13 +808,32 @@ export async function submitExaminationAnswers(payload: {
   readingAnswers: Record<number, string>;
   isPreview?: boolean;
 }): Promise<Submission> {
-  const res = await fetch('/api/submissions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || 'Submission failed.');
+  let res: Response;
+  try {
+    res = await fetch('/api/submissions', {
+      method: 'POST',
+      headers: withOwnerHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    throw new ApiSyncError('Network error while submitting examination.', 'offline');
+  }
+
+  let data: { error?: string; submission?: Submission } = {};
+  try {
+    data = await res.json();
+  } catch {
+    // Non-JSON response
+  }
+
+  if (!res.ok || !data.submission) {
+    throw new ApiSyncError(
+      data.error || `Submission failed (${res.status}).`,
+      res.status >= 502 ? 'offline' : 'failed',
+      undefined,
+      res.status
+    );
+  }
   return data.submission;
 }
 
@@ -481,14 +860,34 @@ export async function enterStudentExam(payload: {
   studentName: string;
   studentCode: string;
 }): Promise<Examination> {
-  const res = await fetch('/api/student/enter', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || 'Could not enter examination.');
-  return data.exam;
+  let res: Response | null = null;
+  let data: { error?: string; exam?: Examination } = {};
+  try {
+    res = await fetch('/api/student/enter', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    data = await res.json();
+  } catch {
+    res = null;
+  }
+
+  if (res && res.ok && data.exam) {
+    return data.exam;
+  }
+
+  if (!res || res.status === 404 || res.status >= 500) {
+    const cloudExam = await fetchPublishedSessionByCodeFromFirestore(
+      payload.accessCode,
+      payload.studentCode
+    );
+    if (cloudExam) {
+      return cloudExam;
+    }
+  }
+
+  throw new Error(data.error || 'Could not enter examination.');
 }
 
 export async function fetchStudentSessionStatus(examId: string): Promise<{

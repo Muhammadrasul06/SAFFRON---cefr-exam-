@@ -7,11 +7,13 @@ import { ExaminationRunner } from './ExaminationRunner';
 interface StudentPortalViewProps {
   onSubmissionCompleted: (submission: Submission) => void;
   onActiveExamChange?: (isActive: boolean) => void;
+  onEnsureExamForSubmit?: (examId: string) => Promise<boolean>;
 }
 
 export const StudentPortalView: React.FC<StudentPortalViewProps> = ({
   onSubmissionCompleted,
   onActiveExamChange,
+  onEnsureExamForSubmit,
 }) => {
   const [activeSessions, setActiveSessions] = useState<
     Array<{
@@ -70,6 +72,7 @@ export const StudentPortalView: React.FC<StudentPortalViewProps> = ({
           onActiveExamChange?.(false);
         }}
         onSubmitted={onSubmissionCompleted}
+        onEnsureExamForSubmit={onEnsureExamForSubmit}
       />
     );
   }

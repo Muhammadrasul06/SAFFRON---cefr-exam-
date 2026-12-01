@@ -176,7 +176,15 @@ export function formatPageList(pages: number[]): string {
 
 export function getEffectiveGroupsForPart(part: ExamPartConfig): QuestionGroupConfig[] {
   if (part.groups && part.groups.length > 0) {
-    return [...part.groups].sort((a, b) => a.startQuestion - b.startQuestion);
+    if (part.groups.length === 1) return part.groups;
+    let sorted = true;
+    for (let i = 1; i < part.groups.length; i++) {
+      if (part.groups[i].startQuestion < part.groups[i - 1].startQuestion) {
+        sorted = false;
+        break;
+      }
+    }
+    return sorted ? part.groups : [...part.groups].sort((a, b) => a.startQuestion - b.startQuestion);
   }
   return [
     {
@@ -204,15 +212,78 @@ export function getQuestionGroupForNumber(
 }
 
 export function getQuestionNumbersForParts(parts: ExamPartConfig[]): number[] {
-  const nums: number[] = [];
+  const seen = new Set<number>();
   for (const part of parts) {
     const start = Math.max(1, part.startQuestion);
     const end = Math.max(start, part.endQuestion);
     for (let q = start; q <= end; q++) {
-      if (!nums.includes(q)) nums.push(q);
+      seen.add(q);
     }
   }
-  return nums.sort((a, b) => a - b);
+  return Array.from(seen).sort((a, b) => a - b);
+}
+
+export interface QuestionMetaEntry {
+  questionType: QuestionType;
+  options: string[];
+  optionLabels?: Record<string, string>;
+  group: QuestionGroupConfig;
+}
+
+function defaultOptionsForType(qType: QuestionType): string[] {
+  if (qType === 'true_false') return ['T', 'F'];
+  if (qType === 'tfni') return ['T', 'F', 'NI'];
+  if (qType === 'matching') return ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+  return ['A', 'B', 'C', 'D'];
+}
+
+export function buildQuestionMetaMap(parts: ExamPartConfig[]): Map<number, QuestionMetaEntry> {
+  const map = new Map<number, QuestionMetaEntry>();
+  for (const part of parts) {
+    const groups = getEffectiveGroupsForPart(part);
+    const fallbackGroup = groups[0];
+    for (const grp of groups) {
+      const qType = grp.questionType ?? part.questionType;
+      const options =
+        grp.options && grp.options.length > 0
+          ? grp.options
+          : part.options && part.options.length > 0
+          ? part.options
+          : defaultOptionsForType(qType);
+      const entry: QuestionMetaEntry = {
+        questionType: qType,
+        options,
+        optionLabels: grp.optionLabels,
+        group: grp,
+      };
+      const start = Math.max(1, grp.startQuestion);
+      const end = Math.max(start, grp.endQuestion);
+      for (let q = start; q <= end; q++) {
+        map.set(q, entry);
+      }
+    }
+    if (fallbackGroup) {
+      const start = Math.max(1, part.startQuestion);
+      const end = Math.max(start, part.endQuestion);
+      for (let q = start; q <= end; q++) {
+        if (!map.has(q)) {
+          const qType = fallbackGroup.questionType ?? part.questionType;
+          map.set(q, {
+            questionType: qType,
+            options:
+              fallbackGroup.options && fallbackGroup.options.length > 0
+                ? fallbackGroup.options
+                : part.options && part.options.length > 0
+                ? part.options
+                : defaultOptionsForType(qType),
+            optionLabels: fallbackGroup.optionLabels,
+            group: fallbackGroup,
+          });
+        }
+      }
+    }
+  }
+  return map;
 }
 
 export function getQuestionTypeForNumber(parts: ExamPartConfig[], qNum: number): QuestionType {
@@ -227,11 +298,8 @@ export function getPartOptionsForQuestion(parts: ExamPartConfig[], qNum: number)
   if (grp?.options && grp.options.length > 0) return grp.options;
   const match = parts.find((p) => qNum >= p.startQuestion && qNum <= p.endQuestion);
   if (match?.options && match.options.length > 0) return match.options;
-  const qType = grp?.questionType ?? match?.questionType;
-  if (qType === 'true_false') return ['T', 'F'];
-  if (qType === 'tfni') return ['T', 'F', 'NI'];
-  if (qType === 'matching') return ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
-  return ['A', 'B', 'C', 'D'];
+  const qType = grp?.questionType ?? match?.questionType ?? 'multiple_choice';
+  return defaultOptionsForType(qType);
 }
 
 export function getOptionLabelsForQuestion(
@@ -607,6 +675,7 @@ export function analyzeAnswerKey(exam: Examination): AnswerAnalysisReport {
     entries: Record<number, AnswerEntry>,
     missingOut: number[]
   ) => {
+    const metaMap = buildQuestionMetaMap(parts);
     for (const qNum of qNums) {
       const entry = entries[qNum];
       if (!entry || entry.acceptableAnswers.length === 0) {
@@ -630,9 +699,10 @@ export function analyzeAnswerKey(exam: Examination): AnswerAnalysisReport {
         });
       }
 
-      const qType = getQuestionTypeForNumber(parts, qNum);
-      const opts = getPartOptionsForQuestion(parts, qNum);
-      const labels = getOptionLabelsForQuestion(parts, qNum);
+      const meta = metaMap.get(qNum);
+      const qType = meta?.questionType ?? 'multiple_choice';
+      const opts = meta?.options ?? ['A', 'B', 'C', 'D'];
+      const labels = meta?.optionLabels;
 
       const incompatible = entry.acceptableAnswers.filter(
         (tok) => !isTokenCompatibleWithType(tok, qType, opts, labels)

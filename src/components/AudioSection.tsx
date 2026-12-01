@@ -13,6 +13,8 @@ import {
 import type {
   AudioFileMetadata,
   Examination,
+  ExamPartConfig,
+  ListeningAudioConfig,
   ListeningPartNumber,
 } from '../types/exam';
 import {
@@ -22,46 +24,104 @@ import {
   formatFileSize,
 } from '../utils/examUtils';
 import {
+  HttpStatusError,
   deleteExamAudio,
+  generateUploadId,
   inspectAudioFile,
   runWithConcurrency,
   uploadSingleAudioSmart,
   type UploadByteProgress,
 } from '../utils/api';
+import { cacheLocalExamBlob, deleteExamFileFromFirestore } from '../lib/firestoreStore';
 import { AudioPreviewPlayer } from './AudioPreviewPlayer';
+import { BufferedNumberInput } from './BufferedInputs';
 
 interface AudioSectionProps {
-  exam: Examination;
-  onExamUpdated: (exam: Examination) => void;
-  onUpdateAudioConfig: (patch: Partial<Examination['audio']>) => Promise<void>;
+  examId: string;
+  audio: ListeningAudioConfig;
+  listeningParts: ExamPartConfig[];
+  onPersistAudioExam: (
+    serverExam: Examination,
+    options?: {
+      assetField?: 'audio';
+      targetAudioPart?: ListeningPartNumber;
+      removedFileIds?: string[];
+    }
+  ) => Promise<Examination>;
+  onUpdateAudioConfig: (patch: Partial<ListeningAudioConfig>) => void | Promise<void>;
+  onEnsureExamOnServer?: () => Promise<void>;
+  onUploadActivityChange?: (delta: number) => void;
 }
+
+type AudioStage = 'waiting' | 'uploading' | 'uploaded' | 'saving' | 'ready' | 'failed';
+
+const AUDIO_STAGE_LABELS: Record<AudioStage, string> = {
+  waiting: 'Waiting to upload',
+  uploading: 'Uploading',
+  uploaded: 'Uploaded successfully',
+  saving: 'Saving file reference',
+  ready: 'Ready',
+  failed: 'Failed',
+};
 
 interface BulkUploadTask {
   id: string;
   file: File;
   targetPart: ListeningPartNumber | null;
-  status: 'queued' | 'uploading' | 'done' | 'error';
+  status: AudioStage;
   progress: UploadByteProgress;
   error?: string;
 }
 
-export const AudioSection: React.FC<AudioSectionProps> = ({
-  exam,
-  onExamUpdated,
+interface PartUploadState {
+  stage: AudioStage;
+  progress: UploadByteProgress;
+}
+
+function validateAudioFile(file: File): string | null {
+  if (file.size <= 0) return `"${file.name}" is empty (0 bytes).`;
+  if (file.size > 200 * 1024 * 1024) return `"${file.name}" exceeds the 200 MB upload limit.`;
+  const lower = file.name.toLowerCase();
+  const isAudioExt = /\.(mp3|wav|m4a|ogg|aac|flac|webm)$/i.test(lower);
+  const isAudioMime = file.type.startsWith('audio/');
+  if (!isAudioExt && !isAudioMime) {
+    return `"${file.name}" is not a supported audio format (MP3, WAV, M4A).`;
+  }
+  return null;
+}
+
+export const AudioSection: React.FC<AudioSectionProps> = React.memo(({
+  examId,
+  audio,
+  listeningParts,
+  onPersistAudioExam,
   onUpdateAudioConfig,
+  onEnsureExamOnServer,
+  onUploadActivityChange,
 }) => {
   const bulkInputRef = useRef<HTMLInputElement | null>(null);
   const continuousInputRef = useRef<HTMLInputElement | null>(null);
 
+  const latestAudioRef = useRef(audio);
+  latestAudioRef.current = audio;
+
+  const inFlightPartsRef = useRef<Set<ListeningPartNumber>>(new Set());
+  const inFlightTaskIdsRef = useRef<Set<string>>(new Set());
+  const continuousInFlightRef = useRef<boolean>(false);
+  const continuousUploadIdRef = useRef<{ sig: string; id: string } | null>(null);
+
   const [bulkDragging, setBulkDragging] = useState(false);
   const [bulkTasks, setBulkTasks] = useState<BulkUploadTask[]>([]);
-  const [partProgress, setPartProgress] = useState<
-    Partial<Record<ListeningPartNumber, UploadByteProgress>>
+  const [partStates, setPartStates] = useState<
+    Partial<Record<ListeningPartNumber, PartUploadState>>
   >({});
   const [partErrors, setPartErrors] = useState<
-    Partial<Record<ListeningPartNumber, { message: string; file: File }>>
+    Partial<Record<ListeningPartNumber, { message: string; file: File; uploadId: string }>>
   >({});
-  const [continuousProgress, setContinuousProgress] = useState<UploadByteProgress | null>(null);
+  const [continuousState, setContinuousState] = useState<{
+    stage: AudioStage;
+    progress: UploadByteProgress;
+  } | null>(null);
 
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -73,35 +133,131 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
 
   const [continuousCurrentTime, setContinuousCurrentTime] = useState<number>(0);
 
-  const uploadTask = async (task: BulkUploadTask) => {
-    setBulkTasks((prev) =>
-      prev.map((t) => (t.id === task.id ? { ...t, status: 'uploading', error: undefined } : t))
-    );
+  const uploadWith404Recovery = async (
+    file: File,
+    durationSeconds: number,
+    options: { mode: 'separate' | 'continuous'; part?: ListeningPartNumber; uploadId: string },
+    onProgress: (info: UploadByteProgress) => void
+  ) => {
+    try {
+      return await uploadSingleAudioSmart(examId, file, durationSeconds, options, onProgress);
+    } catch (err) {
+      if (err instanceof HttpStatusError && err.status === 404 && onEnsureExamOnServer) {
+        await onEnsureExamOnServer();
+        return await uploadSingleAudioSmart(examId, file, durationSeconds, options, onProgress);
+      }
+      throw err;
+    }
+  };
 
+  const uploadTask = async (task: BulkUploadTask) => {
+    if (inFlightTaskIdsRef.current.has(task.id)) return;
+    inFlightTaskIdsRef.current.add(task.id);
+
+    setBulkTasks((prev) =>
+      prev.map((t) =>
+        t.id === task.id
+          ? {
+              ...t,
+              status: 'waiting',
+              error: undefined,
+              progress: { percent: 0, loadedBytes: 0, totalBytes: task.file.size },
+            }
+          : t
+      )
+    );
+    if (task.targetPart) {
+      setPartStates((prev) => ({
+        ...prev,
+        [task.targetPart!]: {
+          stage: 'waiting',
+          progress: { percent: 0, loadedBytes: 0, totalBytes: task.file.size },
+        },
+      }));
+    }
+    onUploadActivityChange?.(1);
+
+    let fileUploaded = false;
     try {
       const inspected = await inspectAudioFile(task.file);
-      const res = await uploadSingleAudioSmart(
-        exam.id,
+
+      setBulkTasks((prev) =>
+        prev.map((t) => (t.id === task.id ? { ...t, status: 'uploading' } : t))
+      );
+
+      const res = await uploadWith404Recovery(
         task.file,
         inspected.durationSeconds,
-        { mode: 'separate', part: task.targetPart ?? undefined },
+        { mode: 'separate', part: task.targetPart ?? undefined, uploadId: task.id },
         (info) => {
           setBulkTasks((prev) =>
-            prev.map((t) => (t.id === task.id ? { ...t, progress: info } : t))
+            prev.map((t) =>
+              t.id === task.id ? { ...t, status: 'uploading', progress: info } : t
+            )
           );
           if (task.targetPart) {
-            setPartProgress((prev) => ({ ...prev, [task.targetPart!]: info }));
+            setPartStates((prev) => ({
+              ...prev,
+              [task.targetPart!]: { stage: 'uploading', progress: info },
+            }));
           }
         }
       );
 
-      onExamUpdated(res.exam);
+      fileUploaded = true;
+      const assignedEntry = res.assigned[0];
+      const uploadedMeta = assignedEntry?.file ?? res.unassigned[0];
+      const assignedPart = assignedEntry?.part;
+      const oldFileId =
+        assignedPart && latestAudioRef.current.parts[assignedPart]?.fileId !== uploadedMeta?.fileId
+          ? latestAudioRef.current.parts[assignedPart]?.fileId
+          : undefined;
+
       setBulkTasks((prev) =>
         prev.map((t) =>
           t.id === task.id
             ? {
                 ...t,
-                status: 'done',
+                status: 'uploaded',
+                progress: { percent: 100, loadedBytes: task.file.size, totalBytes: task.file.size },
+              }
+            : t
+        )
+      );
+
+      if (uploadedMeta) {
+        await cacheLocalExamBlob(
+          examId,
+          uploadedMeta.fileId,
+          task.file.type || 'audio/mpeg',
+          task.file
+        );
+      }
+
+      if (assignedPart) {
+        setBulkTasks((prev) =>
+          prev.map((t) => (t.id === task.id ? { ...t, status: 'saving' } : t))
+        );
+        setPartStates((prev) => ({
+          ...prev,
+          [assignedPart]: {
+            stage: 'saving',
+            progress: { percent: 100, loadedBytes: task.file.size, totalBytes: task.file.size },
+          },
+        }));
+        await onPersistAudioExam(res.exam, {
+          assetField: 'audio',
+          targetAudioPart: assignedPart,
+          removedFileIds: oldFileId ? [oldFileId] : undefined,
+        });
+      }
+
+      setBulkTasks((prev) =>
+        prev.map((t) =>
+          t.id === task.id
+            ? {
+                ...t,
+                status: 'ready',
                 progress: {
                   percent: 100,
                   loadedBytes: task.file.size,
@@ -113,7 +269,7 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
       );
 
       if (task.targetPart) {
-        setPartProgress((prev) => {
+        setPartStates((prev) => {
           const next = { ...prev };
           delete next[task.targetPart!];
           return next;
@@ -121,31 +277,47 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
       }
 
       if (res.unassigned.length > 0) {
-        setUnassignedFiles((prev) => [...prev, ...res.unassigned]);
+        setUnassignedFiles((prev) => {
+          const seen = new Set(prev.map((p) => p.fileId));
+          const added = res.unassigned.filter((u) => !seen.has(u.fileId));
+          return [...prev, ...added];
+        });
         setPendingAssignments((prev) => {
           const next = { ...prev };
           const used = new Set(Object.keys(res.exam.audio.parts).map(Number));
           Object.values(next).forEach((p) => used.add(p));
           for (const f of res.unassigned) {
-            const openPart = LISTENING_PART_NUMBERS.find((p) => !used.has(p)) ?? 1;
-            next[f.fileId] = openPart;
-            used.add(openPart);
+            if (!next[f.fileId]) {
+              const openPart = LISTENING_PART_NUMBERS.find((p) => !used.has(p)) ?? 1;
+              next[f.fileId] = openPart;
+              used.add(openPart);
+            }
           }
           return next;
         });
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Upload failed.';
+      const rawMsg = err instanceof Error ? err.message : 'Upload failed.';
+      const msg = fileUploaded
+        ? `Audio uploaded, but saving reference failed: ${rawMsg}`
+        : rawMsg;
       setBulkTasks((prev) =>
-        prev.map((t) => (t.id === task.id ? { ...t, status: 'error', error: msg } : t))
+        prev.map((t) => (t.id === task.id ? { ...t, status: 'failed', error: msg } : t))
       );
       if (task.targetPart) {
-        setPartProgress((prev) => {
+        setPartStates((prev) => {
           const next = { ...prev };
           delete next[task.targetPart!];
           return next;
         });
+        setPartErrors((prev) => ({
+          ...prev,
+          [task.targetPart!]: { message: msg, file: task.file, uploadId: task.id },
+        }));
       }
+    } finally {
+      inFlightTaskIdsRef.current.delete(task.id);
+      onUploadActivityChange?.(-1);
     }
   };
 
@@ -156,37 +328,53 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
     setError(null);
     setNotice(null);
 
-    const existingFiles = Object.values(exam.audio.parts).filter(Boolean) as AudioFileMetadata[];
+    const existingParts = latestAudioRef.current.parts;
+    const existingFiles = Object.values(existingParts).filter(Boolean) as AudioFileMetadata[];
     const skippedDuplicates: string[] = [];
+    const invalidFiles: string[] = [];
     const seenInBatch = new Set<string>();
+    const activeBatchSigs = new Set(
+      bulkTasks
+        .filter((t) => t.status === 'waiting' || t.status === 'uploading' || t.status === 'saving')
+        .map((t) => `${t.file.name}:${t.file.size}`)
+    );
     const tasks: BulkUploadTask[] = [];
     const reservedParts = new Set<number>();
 
     for (const file of rawFiles) {
+      const validationErr = validateAudioFile(file);
+      if (validationErr) {
+        invalidFiles.push(validationErr);
+        continue;
+      }
+
       const sig = `${file.name}:${file.size}`;
       const alreadyUploaded = existingFiles.some(
         (ex) => ex.originalName === file.name && ex.size === file.size
       );
-      if (alreadyUploaded || seenInBatch.has(sig)) {
+      if (alreadyUploaded || seenInBatch.has(sig) || activeBatchSigs.has(sig)) {
         skippedDuplicates.push(file.name);
         continue;
       }
       seenInBatch.add(sig);
 
       let detected = detectListeningPartFromFilename(file.name);
-      if (detected && (reservedParts.has(detected) || exam.audio.parts[detected])) {
-        // Avoid silent overwrite inside same batch; let user assign if conflict
+      if (detected && (reservedParts.has(detected) || existingParts[detected])) {
         detected = null;
       }
       if (detected) reservedParts.add(detected);
 
       tasks.push({
-        id: `tsk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        id: generateUploadId('blk'),
         file,
         targetPart: detected,
-        status: 'queued',
+        status: 'waiting',
         progress: { percent: 0, loadedBytes: 0, totalBytes: file.size },
       });
+    }
+
+    if (invalidFiles.length > 0) {
+      setError(invalidFiles.join(' '));
     }
 
     if (skippedDuplicates.length > 0) {
@@ -198,13 +386,33 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
     if (tasks.length === 0) return;
     setBulkTasks(tasks);
 
-    // Parallel concurrency = 3 simultaneous uploads for much faster bulk audio throughput
+    // Parallel concurrency = 3 simultaneous uploads for fast bulk audio throughput
     await runWithConcurrency(tasks, 3, async (task) => {
       await uploadTask(task);
     });
   };
 
-  const handleSinglePartFile = async (part: ListeningPartNumber, file: File) => {
+  const handleSinglePartFile = async (
+    part: ListeningPartNumber,
+    file: File,
+    retryUploadId?: string
+  ) => {
+    if (inFlightPartsRef.current.has(part)) {
+      setError(`Part ${part} already has an upload in progress.`);
+      return;
+    }
+
+    const validationErr = validateAudioFile(file);
+    if (validationErr) {
+      setPartErrors((prev) => ({
+        ...prev,
+        [part]: { message: validationErr, file, uploadId: retryUploadId || generateUploadId(`p${part}`) },
+      }));
+      return;
+    }
+
+    const uploadId = retryUploadId || generateUploadId(`p${part}`);
+    inFlightPartsRef.current.add(part);
     setError(null);
     setNotice(null);
     setPartErrors((prev) => {
@@ -212,26 +420,83 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
       delete next[part];
       return next;
     });
-    setPartProgress((prev) => ({
+    setPartStates((prev) => ({
       ...prev,
-      [part]: { percent: 2, loadedBytes: 0, totalBytes: file.size },
+      [part]: {
+        stage: 'waiting',
+        progress: { percent: 0, loadedBytes: 0, totalBytes: file.size },
+      },
     }));
+    onUploadActivityChange?.(1);
+
+    const oldFileId = latestAudioRef.current.parts[part]?.fileId;
+    let fileUploaded = false;
 
     try {
       const inspected = await inspectAudioFile(file);
-      const res = await uploadSingleAudioSmart(
-        exam.id,
+      setPartStates((prev) => ({
+        ...prev,
+        [part]: {
+          stage: 'uploading',
+          progress: { percent: 2, loadedBytes: 0, totalBytes: file.size },
+        },
+      }));
+
+      const res = await uploadWith404Recovery(
         file,
         inspected.durationSeconds,
-        { mode: 'separate', part },
-        (info) => setPartProgress((prev) => ({ ...prev, [part]: info }))
+        { mode: 'separate', part, uploadId },
+        (info) =>
+          setPartStates((prev) => ({
+            ...prev,
+            [part]: { stage: 'uploading', progress: info },
+          }))
       );
-      onExamUpdated(res.exam);
+
+      fileUploaded = true;
+      const uploadedMeta = res.assigned[0]?.file ?? res.exam.audio.parts[part];
+      setPartStates((prev) => ({
+        ...prev,
+        [part]: {
+          stage: 'uploaded',
+          progress: { percent: 100, loadedBytes: file.size, totalBytes: file.size },
+        },
+      }));
+
+      if (uploadedMeta) {
+        await cacheLocalExamBlob(
+          examId,
+          uploadedMeta.fileId,
+          file.type || 'audio/mpeg',
+          file
+        );
+      }
+
+      setPartStates((prev) => ({
+        ...prev,
+        [part]: {
+          stage: 'saving',
+          progress: { percent: 100, loadedBytes: file.size, totalBytes: file.size },
+        },
+      }));
+
+      const removedIds =
+        oldFileId && oldFileId !== uploadedMeta?.fileId ? [oldFileId] : undefined;
+      await onPersistAudioExam(res.exam, {
+        assetField: 'audio',
+        targetAudioPart: part,
+        removedFileIds: removedIds,
+      });
     } catch (err) {
-      const message = err instanceof Error ? err.message : `Failed to upload Part ${part} audio.`;
-      setPartErrors((prev) => ({ ...prev, [part]: { message, file } }));
+      const rawMsg = err instanceof Error ? err.message : `Failed to upload Part ${part} audio.`;
+      const message = fileUploaded
+        ? `Uploaded successfully, but saving file reference failed: ${rawMsg}`
+        : rawMsg;
+      setPartErrors((prev) => ({ ...prev, [part]: { message, file, uploadId } }));
     } finally {
-      setPartProgress((prev) => {
+      inFlightPartsRef.current.delete(part);
+      onUploadActivityChange?.(-1);
+      setPartStates((prev) => {
         const next = { ...prev };
         delete next[part];
         return next;
@@ -240,47 +505,131 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
   };
 
   const handleApplyUnassigned = async () => {
-    const nextParts = { ...exam.audio.parts };
+    const nextParts = { ...latestAudioRef.current.parts };
+    const removedIds: string[] = [];
     for (const file of unassignedFiles) {
       const targetPart = pendingAssignments[file.fileId];
       if (targetPart) {
+        const prevMeta = nextParts[targetPart];
+        if (prevMeta?.fileId && prevMeta.fileId !== file.fileId) {
+          removedIds.push(prevMeta.fileId);
+        }
         nextParts[targetPart] = file;
       }
     }
     await onUpdateAudioConfig({ mode: 'separate', parts: nextParts });
+    if (removedIds.length > 0) {
+      void Promise.all(
+        removedIds.map((fid) => deleteExamFileFromFirestore(examId, fid).catch(() => {}))
+      );
+    }
     setUnassignedFiles([]);
     setPendingAssignments({});
     setNotice('Manual audio assignments saved.');
   };
 
   const handleContinuousFile = async (file: File) => {
+    if (continuousInFlightRef.current) {
+      setError('A continuous audio upload is already in progress.');
+      return;
+    }
+
+    const validationErr = validateAudioFile(file);
+    if (validationErr) {
+      setError(validationErr);
+      return;
+    }
+
+    const sig = `${file.name}:${file.size}:${file.lastModified}`;
+    const uploadId =
+      continuousUploadIdRef.current?.sig === sig
+        ? continuousUploadIdRef.current.id
+        : generateUploadId('cont');
+    continuousUploadIdRef.current = { sig, id: uploadId };
+
+    continuousInFlightRef.current = true;
     setError(null);
     setNotice(null);
-    setContinuousProgress({ percent: 2, loadedBytes: 0, totalBytes: file.size });
+    setContinuousState({
+      stage: 'waiting',
+      progress: { percent: 0, loadedBytes: 0, totalBytes: file.size },
+    });
+    onUploadActivityChange?.(1);
+
+    const oldFileId = latestAudioRef.current.continuousFile?.fileId;
+    let fileUploaded = false;
 
     try {
       const inspected = await inspectAudioFile(file);
-      const res = await uploadSingleAudioSmart(
-        exam.id,
+      setContinuousState({
+        stage: 'uploading',
+        progress: { percent: 2, loadedBytes: 0, totalBytes: file.size },
+      });
+
+      const res = await uploadWith404Recovery(
         file,
         inspected.durationSeconds,
-        { mode: 'continuous' },
-        (info) => setContinuousProgress(info)
+        { mode: 'continuous', uploadId },
+        (info) => setContinuousState({ stage: 'uploading', progress: info })
       );
-      onExamUpdated(res.exam);
-      setNotice('Continuous listening audio uploaded and ready to play.');
+
+      fileUploaded = true;
+      const uploadedMeta = res.exam.audio.continuousFile;
+      setContinuousState({
+        stage: 'uploaded',
+        progress: { percent: 100, loadedBytes: file.size, totalBytes: file.size },
+      });
+
+      if (uploadedMeta) {
+        await cacheLocalExamBlob(
+          examId,
+          uploadedMeta.fileId,
+          file.type || 'audio/mpeg',
+          file
+        );
+      }
+
+      setContinuousState({
+        stage: 'saving',
+        progress: { percent: 100, loadedBytes: file.size, totalBytes: file.size },
+      });
+
+      const removedIds =
+        oldFileId && oldFileId !== uploadedMeta?.fileId ? [oldFileId] : undefined;
+      await onPersistAudioExam(res.exam, {
+        assetField: 'audio',
+        removedFileIds: removedIds,
+      });
+
+      continuousUploadIdRef.current = null;
+      setNotice('Continuous listening audio uploaded and saved.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to upload continuous audio.');
+      const rawMsg = err instanceof Error ? err.message : 'Failed to upload continuous audio.';
+      setError(
+        fileUploaded
+          ? `Audio uploaded, but saving file reference failed: ${rawMsg}`
+          : rawMsg
+      );
     } finally {
-      setContinuousProgress(null);
+      continuousInFlightRef.current = false;
+      onUploadActivityChange?.(-1);
+      setContinuousState(null);
     }
   };
 
   const handleRemovePart = async (part: ListeningPartNumber | 'continuous') => {
     setError(null);
+    const oldFileId =
+      part === 'continuous'
+        ? latestAudioRef.current.continuousFile?.fileId
+        : latestAudioRef.current.parts[part]?.fileId;
     try {
-      const res = await deleteExamAudio(exam.id, part);
-      onExamUpdated(res.exam);
+      const res = await deleteExamAudio(examId, part);
+      await onPersistAudioExam(res.exam, {
+        assetField: 'audio',
+        targetAudioPart: part === 'continuous' ? undefined : part,
+        removedFileIds: oldFileId ? [oldFileId] : undefined,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to remove audio.');
     }
@@ -290,11 +639,11 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
     if (bulkTasks.length === 0) return null;
     const totalBytes = bulkTasks.reduce((sum, t) => sum + t.file.size, 0);
     const loadedBytes = bulkTasks.reduce(
-      (sum, t) => sum + (t.status === 'done' ? t.file.size : t.progress.loadedBytes),
+      (sum, t) => sum + (t.status === 'ready' || t.status === 'uploaded' || t.status === 'saving' ? t.file.size : t.progress.loadedBytes),
       0
     );
-    const doneCount = bulkTasks.filter((t) => t.status === 'done').length;
-    const errCount = bulkTasks.filter((t) => t.status === 'error').length;
+    const doneCount = bulkTasks.filter((t) => t.status === 'ready').length;
+    const errCount = bulkTasks.filter((t) => t.status === 'failed').length;
     const percent = totalBytes > 0 ? Math.round((loadedBytes / totalBytes) * 100) : 0;
     const active = doneCount + errCount < bulkTasks.length;
     return { totalBytes, loadedBytes, doneCount, errCount, percent, active };
@@ -303,7 +652,7 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
   const duplicateNames = new Set<string>();
   const seenFiles = new Map<string, number>();
   for (const p of LISTENING_PART_NUMBERS) {
-    const f = exam.audio.parts[p];
+    const f = audio.parts[p];
     if (f) {
       const key = `${f.originalName}:${f.size}`;
       const count = (seenFiles.get(key) ?? 0) + 1;
@@ -312,7 +661,7 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
     }
   }
 
-  const uploadedPartCount = LISTENING_PART_NUMBERS.filter((p) => Boolean(exam.audio.parts[p])).length;
+  const uploadedPartCount = LISTENING_PART_NUMBERS.filter((p) => Boolean(audio.parts[p])).length;
 
   return (
     <section className="bg-white border border-neutral-200 rounded-xl p-6 space-y-5">
@@ -331,7 +680,7 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
             type="button"
             onClick={() => onUpdateAudioConfig({ mode: 'separate' })}
             className={`px-3 py-1.5 rounded-md font-medium transition-colors whitespace-nowrap ${
-              exam.audio.mode === 'separate'
+              audio.mode === 'separate'
                 ? 'bg-white text-neutral-900 shadow-sm'
                 : 'text-neutral-600 hover:text-neutral-900'
             }`}
@@ -342,7 +691,7 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
             type="button"
             onClick={() => onUpdateAudioConfig({ mode: 'continuous' })}
             className={`px-3 py-1.5 rounded-md font-medium transition-colors whitespace-nowrap ${
-              exam.audio.mode === 'continuous'
+              audio.mode === 'continuous'
                 ? 'bg-white text-neutral-900 shadow-sm'
                 : 'text-neutral-600 hover:text-neutral-900'
             }`}
@@ -366,7 +715,7 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
         </div>
       )}
 
-      {duplicateNames.size > 0 && exam.audio.mode === 'separate' && (
+      {duplicateNames.size > 0 && audio.mode === 'separate' && (
         <div className="flex items-center gap-2 p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900">
           <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
           <span>
@@ -375,7 +724,7 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
         </div>
       )}
 
-      {exam.audio.mode === 'separate' ? (
+      {audio.mode === 'separate' ? (
         <div className="space-y-5">
           <input
             ref={bulkInputRef}
@@ -496,19 +845,22 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
                       <div className="w-full h-1 bg-neutral-100 rounded-full overflow-hidden mt-1.5">
                         <div
                           className={`h-full transition-all duration-150 ${
-                            t.status === 'error'
+                            t.status === 'failed'
                               ? 'bg-red-500'
-                              : t.status === 'done'
+                              : t.status === 'ready'
                               ? 'bg-emerald-600'
                               : 'bg-amber-600'
                           }`}
                           style={{ width: `${t.progress.percent}%` }}
                         />
                       </div>
+                      {t.error && (
+                        <div className="text-[11px] text-red-600 mt-1 truncate">{t.error}</div>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0 font-mono tabular-nums text-[11px]">
-                      {t.status === 'error' ? (
+                      {t.status === 'failed' ? (
                         <button
                           type="button"
                           onClick={() => uploadTask(t)}
@@ -516,13 +868,13 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
                         >
                           <RotateCw className="w-3 h-3" /> Retry
                         </button>
-                      ) : t.status === 'done' ? (
+                      ) : t.status === 'ready' ? (
                         <span className="text-emerald-700 font-sans font-medium">
-                          Ready
+                          {AUDIO_STAGE_LABELS.ready}
                         </span>
                       ) : (
                         <span className="text-neutral-600">
-                          {t.progress.percent}% · {formatFileSize(t.progress.loadedBytes)}/{formatFileSize(t.progress.totalBytes)}
+                          {AUDIO_STAGE_LABELS[t.status]} · {t.progress.percent}%
                         </span>
                       )}
                     </div>
@@ -589,14 +941,15 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
           {/* Six Dedicated Listening Part Upload Cards */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
             {LISTENING_PART_NUMBERS.map((partNum) => {
-              const file = exam.audio.parts[partNum];
-              const partConfig = exam.structure.listeningParts.find((p) => p.partNumber === partNum);
-              const prog = partProgress[partNum];
+              const file = audio.parts[partNum];
+              const partConfig = listeningParts.find((p) => p.partNumber === partNum);
+              const pState = partStates[partNum];
               const pErr = partErrors[partNum];
 
               return (
                 <PartAudioCard
                   key={partNum}
+                  examId={examId}
                   partNum={partNum}
                   questionRange={
                     partConfig
@@ -604,15 +957,15 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
                       : ''
                   }
                   file={file}
-                  uploadProgress={prog}
+                  uploadState={pState}
                   uploadError={pErr}
-                  onUpload={(f) => handleSinglePartFile(partNum, f)}
+                  onUpload={(f, retryUid) => handleSinglePartFile(partNum, f, retryUid)}
                   onRemove={() => handleRemovePart(partNum)}
                   onUpdateDuration={(dur, playable) => {
                     if (!file || (file.durationSeconds === dur && file.playable === playable)) return;
                     onUpdateAudioConfig({
                       parts: {
-                        ...exam.audio.parts,
+                        ...latestAudioRef.current.parts,
                         [partNum]: { ...file, durationSeconds: dur, playable },
                       },
                     });
@@ -637,7 +990,7 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
             }}
           />
 
-          {!exam.audio.continuousFile ? (
+          {!audio.continuousFile ? (
             <div
               onClick={() => continuousInputRef.current?.click()}
               role="button"
@@ -664,10 +1017,10 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-xs">
                     <span className="font-semibold text-neutral-900">
-                      {exam.audio.continuousFile.originalName}
+                      {audio.continuousFile.originalName}
                     </span>
                     <span className="text-neutral-500 tabular-nums">
-                      {formatDuration(exam.audio.continuousFile.durationSeconds)} · {formatFileSize(exam.audio.continuousFile.size)}
+                      {formatDuration(audio.continuousFile.durationSeconds)} · {formatFileSize(audio.continuousFile.size)}
                     </span>
                     <span className="text-emerald-700 font-medium">· Ready to play</span>
                   </div>
@@ -690,7 +1043,9 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
                 </div>
 
                 <AudioPreviewPlayer
-                  src={exam.audio.continuousFile.url}
+                  src={audio.continuousFile.url}
+                  examId={examId}
+                  fileId={audio.continuousFile.fileId}
                   onTimeCapture={(sec) => setContinuousCurrentTime(sec)}
                 />
               </div>
@@ -707,21 +1062,21 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
                   </thead>
                   <tbody className="divide-y divide-neutral-100">
                     {LISTENING_PART_NUMBERS.map((p) => {
-                      const seg = exam.audio.segments[p];
+                      const seg = audio.segments[p];
                       return (
                         <tr key={p}>
                           <td className="py-2 px-3.5 font-medium text-neutral-900">Part {p}</td>
                           <td className="py-2 px-3.5">
                             <div className="flex items-center gap-1.5">
-                              <input
-                                type="number"
+                              <BufferedNumberInput
                                 min={0}
+                                fallback={0}
                                 value={seg.startSeconds}
-                                onChange={(e) =>
+                                onCommit={(val) =>
                                   onUpdateAudioConfig({
                                     segments: {
-                                      ...exam.audio.segments,
-                                      [p]: { ...seg, startSeconds: Math.max(0, Number(e.target.value)) },
+                                      ...audio.segments,
+                                      [p]: { ...seg, startSeconds: val },
                                     },
                                   })
                                 }
@@ -732,7 +1087,7 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
                                 onClick={() =>
                                   onUpdateAudioConfig({
                                     segments: {
-                                      ...exam.audio.segments,
+                                      ...audio.segments,
                                       [p]: { ...seg, startSeconds: continuousCurrentTime },
                                     },
                                   })
@@ -745,15 +1100,15 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
                           </td>
                           <td className="py-2 px-3.5">
                             <div className="flex items-center gap-1.5">
-                              <input
-                                type="number"
+                              <BufferedNumberInput
                                 min={1}
+                                fallback={1}
                                 value={seg.endSeconds}
-                                onChange={(e) =>
+                                onCommit={(val) =>
                                   onUpdateAudioConfig({
                                     segments: {
-                                      ...exam.audio.segments,
-                                      [p]: { ...seg, endSeconds: Math.max(1, Number(e.target.value)) },
+                                      ...audio.segments,
+                                      [p]: { ...seg, endSeconds: val },
                                     },
                                   })
                                 }
@@ -764,7 +1119,7 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
                                 onClick={() =>
                                   onUpdateAudioConfig({
                                     segments: {
-                                      ...exam.audio.segments,
+                                      ...audio.segments,
                                       [p]: { ...seg, endSeconds: continuousCurrentTime },
                                     },
                                   })
@@ -787,18 +1142,18 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
             </div>
           )}
 
-          {continuousProgress && (
+          {continuousState && (
             <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg space-y-1.5">
               <div className="flex justify-between text-xs font-medium text-neutral-800">
-                <span>Uploading continuous audio...</span>
+                <span>{AUDIO_STAGE_LABELS[continuousState.stage]}...</span>
                 <span className="font-mono tabular-nums">
-                  {formatFileSize(continuousProgress.loadedBytes)} / {formatFileSize(continuousProgress.totalBytes)} ({continuousProgress.percent}%)
+                  {formatFileSize(continuousState.progress.loadedBytes)} / {formatFileSize(continuousState.progress.totalBytes)} ({continuousState.progress.percent}%)
                 </span>
               </div>
               <div className="w-full h-1.5 bg-neutral-200 rounded-full overflow-hidden">
                 <div
                   className="h-full bg-amber-600 transition-all duration-150"
-                  style={{ width: `${continuousProgress.percent}%` }}
+                  style={{ width: `${continuousState.progress.percent}%` }}
                 />
               </div>
             </div>
@@ -807,24 +1162,26 @@ export const AudioSection: React.FC<AudioSectionProps> = ({
       )}
     </section>
   );
-};
+});
 
 interface PartAudioCardProps {
+  examId: string;
   partNum: ListeningPartNumber;
   questionRange: string;
   file?: AudioFileMetadata;
-  uploadProgress?: UploadByteProgress;
-  uploadError?: { message: string; file: File };
-  onUpload: (file: File) => void;
+  uploadState?: PartUploadState;
+  uploadError?: { message: string; file: File; uploadId: string };
+  onUpload: (file: File, retryUploadId?: string) => void;
   onRemove: () => void;
   onUpdateDuration: (dur: number, playable: boolean) => void;
 }
 
-const PartAudioCard: React.FC<PartAudioCardProps> = ({
+const PartAudioCard: React.FC<PartAudioCardProps> = React.memo(({
+  examId,
   partNum,
   questionRange,
   file,
-  uploadProgress,
+  uploadState,
   uploadError,
   onUpload,
   onRemove,
@@ -875,10 +1232,10 @@ const PartAudioCard: React.FC<PartAudioCardProps> = ({
               <span className="text-neutral-500 tabular-nums">{questionRange}</span>
             </>
           )}
-          {file && file.playable && !uploadProgress && (
+          {file && file.playable && !uploadState && (
             <>
               <span className="text-neutral-400" aria-hidden="true">·</span>
-              <span className="text-emerald-700 font-medium">Ready to play</span>
+              <span className="text-emerald-700 font-medium">Ready</span>
             </>
           )}
         </div>
@@ -887,16 +1244,18 @@ const PartAudioCard: React.FC<PartAudioCardProps> = ({
           <div className="flex items-center gap-1.5">
             <button
               type="button"
+              disabled={Boolean(uploadState)}
               onClick={() => inputRef.current?.click()}
-              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium border border-neutral-200 rounded hover:bg-neutral-50 text-neutral-700"
+              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium border border-neutral-200 rounded hover:bg-neutral-50 text-neutral-700 disabled:opacity-50"
             >
               <RefreshCw className="w-3 h-3" /> Replace
             </button>
             <button
               type="button"
+              disabled={Boolean(uploadState)}
               onClick={onRemove}
               aria-label={`Remove Part ${partNum} audio`}
-              className="p-1 text-neutral-400 hover:text-red-600 rounded transition-colors"
+              className="p-1 text-neutral-400 hover:text-red-600 rounded transition-colors disabled:opacity-50"
             >
               <Trash2 className="w-3.5 h-3.5" />
             </button>
@@ -904,8 +1263,9 @@ const PartAudioCard: React.FC<PartAudioCardProps> = ({
         ) : (
           <button
             type="button"
+            disabled={Boolean(uploadState)}
             onClick={() => inputRef.current?.click()}
-            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-white border border-neutral-200 rounded-md hover:border-amber-500 text-neutral-800"
+            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-white border border-neutral-200 rounded-md hover:border-amber-500 text-neutral-800 disabled:opacity-50"
           >
             <Upload className="w-3 h-3 text-amber-600" /> Upload audio
           </button>
@@ -917,7 +1277,7 @@ const PartAudioCard: React.FC<PartAudioCardProps> = ({
           <span className="truncate">{uploadError.message}</span>
           <button
             type="button"
-            onClick={() => onUpload(uploadError.file)}
+            onClick={() => onUpload(uploadError.file, uploadError.uploadId)}
             className="inline-flex items-center gap-1 px-2 py-0.5 bg-white border border-red-300 rounded font-medium shrink-0"
           >
             <RotateCw className="w-3 h-3" /> Retry
@@ -925,18 +1285,18 @@ const PartAudioCard: React.FC<PartAudioCardProps> = ({
         </div>
       )}
 
-      {uploadProgress ? (
+      {uploadState ? (
         <div className="space-y-1.5 py-2">
           <div className="flex justify-between text-[11px] text-neutral-600">
-            <span>Uploading Part {partNum}...</span>
+            <span>{AUDIO_STAGE_LABELS[uploadState.stage]}...</span>
             <span className="font-mono tabular-nums">
-              {formatFileSize(uploadProgress.loadedBytes)} / {formatFileSize(uploadProgress.totalBytes)} ({uploadProgress.percent}%)
+              {formatFileSize(uploadState.progress.loadedBytes)} / {formatFileSize(uploadState.progress.totalBytes)} ({uploadState.progress.percent}%)
             </span>
           </div>
           <div className="w-full h-1.5 bg-neutral-200 rounded-full overflow-hidden">
             <div
               className="h-full bg-amber-600 transition-all duration-150"
-              style={{ width: `${uploadProgress.percent}%` }}
+              style={{ width: `${uploadState.progress.percent}%` }}
             />
           </div>
         </div>
@@ -950,6 +1310,8 @@ const PartAudioCard: React.FC<PartAudioCardProps> = ({
           </div>
           <AudioPreviewPlayer
             src={file.url}
+            examId={examId}
+            fileId={file.fileId}
             compact
             onMetadataReady={onUpdateDuration}
           />
@@ -964,4 +1326,4 @@ const PartAudioCard: React.FC<PartAudioCardProps> = ({
       )}
     </div>
   );
-};
+});
